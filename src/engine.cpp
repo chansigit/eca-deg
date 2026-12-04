@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <emmintrin.h>
 
 #include "eca_deg.hpp"
 
@@ -84,6 +85,17 @@ inline double zscore(int64_t u2, int64_t na, int64_t nr, u128 ties, bool tie) {
 }
 
 // Level of a value: round half up of x * levels_per_unit; a nonzero value is at least level 1.
+// The copy's level without checks: round half up of x * lpu, at least 1 when x != 0 (same value as level_of for
+// valid x). Branch-free; vmin keeps the lowest x, and NaN and infinity convert to 2^63, so a bad value shows as
+// vmin < 0 or a level above MAX_LEVEL, and level_of over the included rows then names the error.
+inline uint64_t level_fast(double x, double lpu, __m128d& vmin) {
+    const __m128d xv = _mm_set_sd(x);
+    const __m128d v = _mm_add_sd(_mm_mul_sd(xv, _mm_set_sd(lpu)), _mm_set_sd(0.5));
+    const __m128d one = _mm_and_pd(_mm_cmpneq_sd(xv, _mm_setzero_pd()), _mm_set_sd(1.0));
+    vmin = _mm_min_sd(xv, vmin);
+    return static_cast<uint64_t>(_mm_cvttsd_si64(_mm_max_sd(one, v)));  // max_sd(a, b) is b when either is NaN
+}
+
 inline u32 level_of(double x, double lpu, int& err) {
     const double v = x * lpu;
     if (!(v >= 0.0)) {
@@ -496,8 +508,8 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         const int64_t j0 = blk[ib], j1 = blk[ib + 1], bg = j1 - j0;
         boff[0] = 0;
         for (int64_t jj = 0; jj < bg; ++jj) boff[jj + 1] = boff[jj] + tot[j0 + jj];
-        int maxl = 0;
-#pragma omp parallel num_threads(T) reduction(| : err) reduction(max : maxl)
+        int maxl = 0, suspect = 0;
+#pragma omp parallel num_threads(T) reduction(| : err, suspect) reduction(max : maxl)
         {
             const int k = omp_get_thread_num();
             u32* f = fill.p + static_cast<int64_t>(k) * maxg;
@@ -507,6 +519,8 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
             while (g < G && gstart[g] < chunk[k]) ++g;
             u16* s = stream.p;
             u32 ml = 0;
+            uint64_t mlu = 0;
+            __m128d vmin = _mm_setzero_pd();
             for (int64_t p = chunk[k]; p < chunk[k + 1]; ++p) {
                 while (g < G && gstart[g] == p) {  // group g starts here: remember where, in every gene
                     u32* gg = goff.p + g;
@@ -518,8 +532,8 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                     const V* x = data + r * m.ld + j0;
                     for (int64_t jj = 0; jj < bg; ++jj) {
                         if (x[jj] != 0) {
-                            const u32 l = level_of(static_cast<double>(x[jj]), lpu, err);
-                            ml = l > ml ? l : ml;
+                            const uint64_t l = level_fast(static_cast<double>(x[jj]), lpu, vmin);
+                            mlu = l > mlu ? l : mlu;
                             s[f[jj]++] = static_cast<u16>(l);
                         }
                     }
@@ -537,14 +551,28 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                     for (; q < b; ++q) {
                         const int64_t j = static_cast<int64_t>(idx[q]);
                         if (j >= j1) break;
-                        const u32 l = level_of(static_cast<double>(data[q]), lpu, err);
-                        ml = l > ml ? l : ml;
+                        const uint64_t l = level_fast(static_cast<double>(data[q]), lpu, vmin);
+                        mlu = l > mlu ? l : mlu;
                         s[f[j - j0]++] = static_cast<u16>(l);
                     }
                     cur[p] = q;
                 }
             }
+            if (mlu > static_cast<uint64_t>(MAX_LEVEL) || _mm_cvtsd_f64(vmin) < 0.0) suspect = 1;
+            ml = static_cast<u32>(mlu < static_cast<uint64_t>(MAX_LEVEL) ? mlu : MAX_LEVEL);
             maxl = static_cast<int>(ml);
+        }
+        if (suspect) {  // name the error: the exact checks over every included row
+            int e = 0;
+            for (int64_t p = 0; p < N; ++p) {
+                const int64_t r = perm[p];
+                if (m.dense) {
+                    for (int64_t j = 0; j < ng; ++j) level_of(static_cast<double>(data[r * m.ld + j]), lpu, e);
+                } else {
+                    for (int64_t q = ptr[r]; q < ptr[r + 1]; ++q) level_of(static_cast<double>(data[q]), lpu, e);
+                }
+            }
+            err |= e ? e : E_RANGE;  // E_RANGE: v + 0.5 rounded up to 2^16 at the very edge
         }
         if (err) break;
         for (int64_t jj = 0; jj < bg; ++jj) goff[jj * (G + 1) + G] = static_cast<u32>(boff[jj + 1]);

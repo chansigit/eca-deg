@@ -60,16 +60,18 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 | The row-end array alone, prefetch back to 8 lines | plane node: inside ±10 % noise. Zen 4 dev node, 3 rounds alternated: Fat copy 0.90-0.92 against 0.90-0.91 s, K562 4.29-4.36 against 4.29-4.35 s | dropped | no effect: the `indptr` prefetch of the row 8 ahead already hides that read |
 | Software write-combining: each gene's levels collect in a 64-byte line buffer (bg x 64 B per thread), a full line goes to the stream with one non-temporal store (no read-for-ownership, one TLB access per 32 values), partial first and last lines with plain stores | same bytes (Fat, 1 and 3 threads). Zen 4 dev node, 1 thread, 3 rounds alternated: Fat copy 0.90-0.91 → 0.96 s, K562 OVR copy 4.37-4.43 → 4.66-4.71 s; count phase unchanged | dropped | 6 % slower: the scattered stores are not where the copy waits (the write heads, 570-3,500 lines, stay in L1/L2); the buffer adds a load, a store and a branch that mispredicts once per line. Not tried at a full node, where memory bandwidth could change the picture; a full node's copy is likely not bandwidth-bound either (Rome, K562 OVR at 32 threads: 0.43 s in all; at the copy's 1-thread share of 63 % that is about 33 GB/s of reads, against 204 GB/s peak of the node's 8 channels) |
 | 2 MB pages for the stream again, on the quiet Zen 4 dev node (`posix_memalign` 2 MB + `madvise(MADV_HUGEPAGE)`; THP `madvise`, defrag `always` there too) | 1 thread, 3 rounds alternated: Fat copy 0.90-0.91 → 0.87-0.88 s (−3.5 %, total −2 %), K562 OVR copy 4.29-4.36 → 4.26-4.34 s (no change) | dropped | the plane-node result holds on a quiet node: a small gain where a block has thousands of write heads (Fat, 3,500 genes per block), none with 570 (K562). Under 2 % of a run, for code that asks the kernel for huge pages on nodes whose defrag setting compacts memory in the page fault |
+| Deeper prefetch again, on the quiet Zen 4 node: every line of the row's expected part in this block (row length left x the block's share of the remaining entries, up to 32 lines), the first 8 lines into L1 and the rest (a) into L1 too or (b) into L2 only (`prefetcht2`) | 1 thread, 3 rounds alternated: (a) Fat copy 0.90 → 0.95-0.96 s, K562 OVR 4.30 → 4.58 s; (b) 0.90 / 4.29-4.30 s, no change | dropped | (a) repeats the plane-node finding, so deep L1 prefetch hurts; (b) changes nothing, so the reads are not waiting for lack of prefetch either |
+| Hardware counters (the plane node's Rome has them; the dev node's perf does not): cycles and instructions per function, Fat, 1 thread | copy: 30 instructions per stored value at 1.95 per cycle; count: 2.70 per cycle; pass 0: 1.66 | diagnosis | the copy is limited by its instruction count as much as by memory: the level alone took about 16 instructions with two range branches and a flag-based fix-up for small nonzero values |
+| Branch-free level with SSE2 intrinsics (`level_fast`): x·lpu + 0.5 (same two roundings), max with 1.0 masked by x ≠ 0, one `cvttsd2si`; the checks become the running minimum of x and the highest level (NaN and infinity convert to 2^63); if either is out of range, the exact `level_of` re-reads the included rows to name the error | same bytes (Fat, tests incl. the NaN, negative and too-large errors, every CPU build). Rome counters, 2 runs each: copy instructions 14.6 → 10.85 G (−26 %), cycles 7.53 → 6.29 G (−16 %). Zen 4 dev node, 3 rounds alternated: Fat copy 0.90 → 0.87-0.88 s, K562 OVR copy 4.29-4.31 → 4.16-4.17 s (−3 %). Rome plane node, 1 thread, 3 rounds alternated: Fat copy 1.11-1.15 → 0.93-0.94 s (−17 %, total 2.13-2.19 → 1.95 s), K562 OVR copy 6.4-7.6 → 4.9-5.3 s (total 9.7-10.8 → 8.2-8.5 s) | kept | written in plain C++ the same function compiled to branches (GCC keeps `?:` on doubles as branches without fast-math); the intrinsics pin the instructions. Zen 4's wider core ran the old code better, so its gain is smaller |
 
-Remaining cost of the copy at 1 thread: about 5 ns per stored value (K562 5.9 s for 1.12 G). At 8 threads K562
-copy is about 1.4 s, a 4x speed-up only. A perf profile (Zen 4 dev node, Fat, 1 thread;
-the node's perf has no hardware counters, so timer samples with some skid) puts 43 % of the copy loop's samples on
-the instruction after the store into the stream and 10 % on the software prefetch of the row's values: the loop
-waits on memory (a store waits for its address translation before it retires; a prefetch waits for a free miss
-buffer). With write-combining and huge pages both giving little, the waits are most likely the reads: each row is
-visited once per block for a short run (Fat about 250 values, 1 KB of indices and 1 KB of values) starting at a
-random address, too short for the hardware prefetcher to get ahead. Pass 0, which reads whole rows, takes
-0.8 ns per value against the copy's 3.8 ns (Zen 4).
+Cost of the copy at 1 thread before the branch-free level: about 5 ns per stored value on the shared plane node
+(K562 5.9 s for 1.12 G), 3.8 ns on the quiet Zen 4 node (4.3 s). A timer-sampled perf profile (Zen 4 dev node, no
+hardware counters there) puts 43 % of the copy loop's samples just after the store into the stream and 10 % on the
+row prefetch, which first suggested memory waits. Write-combining, huge pages and deeper prefetch then changed
+little or nothing, and the Rome counters showed 30 instructions per value at 1.95 per cycle: the loop is limited by
+its instruction count about as much as by memory. The branch-free level (last row of the table) took the copy to
+about 22 instructions per value. Pass 0, which only counts indices, takes 0.8 ns per value against the copy's
+3.6 ns (Zen 4).
 
 ## Pass 0 (entries per chunk and gene)
 
@@ -127,7 +129,9 @@ faster on K562 but 5 % slower on Fat at 24 threads. The same settings lose as on
 large blocks lose more (2^28: +70-90 % on Fat; 1 MB L2). Defaults kept. Per core the scaling is like Rome's
 (about 60 % of linear).
 
-Zen 4 Siena (znver4): queued.
+Zen 4 Siena (znver4): the first job (54648644, sh04-01n27) measured nothing: its test suite, 5 s elsewhere,
+took 80 min with 10 s of CPU in all (the node waited on its file system) and the job hit its time limit.
+Resubmitted on the build with `level_fast`, that node excluded.
 
 ## Ideas weighed and not tried
 
