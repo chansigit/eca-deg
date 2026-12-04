@@ -11,7 +11,8 @@ environment variables, except where a script records how its data was made on th
 | `cmp_ref.py` | `cmp_ref.py ref.npz new.npz`: are two saved results byte-identical |
 | `prep_k562.py` | K562 essential (scPerturb h5ad) to normalize_total(1e4) + log1p float32 CSR npy parts and labels |
 | `bench_k562.py` | one contender (eca-deg, illico, scanpy 1.13 `wilcoxon_illico`, eca-rsi's current engine), one task (OVR, OVO), one thread count; prints a JSON line with times and peak memory above the input |
-| `job_k562.sh` | the Slurm job that runs the whole comparison on one node (Sherlock paths) |
+| `bench_fat.py` | one contender on one MSP round of Fat (globals + locals; illico and scanpy call each local comparison on its subset) |
+| `job_bench.sh` | the Slurm job that runs the whole comparison (K562 and Fat) on one node from a frozen snapshot (Sherlock paths) |
 | `acc_k562.py` | exact (unquantized) z of every perturbation vs control by searchsorted, against eca-deg, ties corrected and not |
 | `tbl_time.py` | times `Result.table` at one thread and saves it, for before/after comparisons |
 | `table_sort.cpp` | microbenchmark: radix + insertion sort of \|z\| against `std::sort` |
