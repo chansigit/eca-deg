@@ -561,14 +561,16 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     // 2. pass 0: entries per chunk and gene, turned into each chunk's offset within the gene
     Buf<int32_t> cnt;
     Buf<int64_t> cur, tot;
-    if (!cnt.alloc(static_cast<int64_t>(T) * ng, true) || !tot.alloc(ng, false)) return E_MEMORY;
+    const int64_t CS = (ng + 1023) / 1024 * 1024;  // each thread's counts on 4 KB pages of their own (see fill below)
+    if (!cnt.alloc(static_cast<int64_t>(T) * CS + 1024, true) || !tot.alloc(ng, false)) return E_MEMORY;
+    int32_t* const cb = reinterpret_cast<int32_t*>((reinterpret_cast<uintptr_t>(cnt.p) + 4095) & ~static_cast<uintptr_t>(4095));
     if (!m.dense && !cur.alloc(N, false)) return E_MEMORY;
     int err = 0;
     tm[1] = omp_get_wtime();
 #pragma omp parallel num_threads(T) reduction(| : err)
     {
         const int k = omp_get_thread_num();
-        int32_t* cc = cnt.p + static_cast<int64_t>(k) * ng;
+        int32_t* cc = cb + static_cast<int64_t>(k) * CS;
         for (int64_t p = chunk[k]; p < chunk[k + 1]; ++p) {
             const int64_t r = perm[p];
             if (m.dense) {
@@ -599,8 +601,8 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     for (int64_t j = 0; j < ng; ++j) {
         int64_t run = 0;
         for (int k = 0; k < T; ++k) {
-            const int64_t v = cnt[static_cast<int64_t>(k) * ng + j];
-            cnt[static_cast<int64_t>(k) * ng + j] = static_cast<int32_t>(run);
+            const int64_t v = cb[static_cast<int64_t>(k) * CS + j];
+            cb[static_cast<int64_t>(k) * CS + j] = static_cast<int32_t>(run);
             run += v;
         }
         tot[j] = run;
@@ -674,7 +676,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         {
             const int k = omp_get_thread_num();
             u32* f = fb + static_cast<int64_t>(k) * FS;
-            const int32_t* cc = cnt.p + static_cast<int64_t>(k) * ng + j0;
+            const int32_t* cc = cb + static_cast<int64_t>(k) * CS + j0;
             for (int64_t jj = 0; jj < bg; ++jj) f[jj] = static_cast<u32>(boff[jj] + cc[jj]);
             int64_t g = 0;
             while (g < G && gstart[g] < chunk[k]) ++g;
