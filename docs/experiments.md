@@ -58,9 +58,18 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 | Matrix in anonymous memory (`np.load`) instead of a page-cache mapping (`mmap_mode="r"`), one run | copy 1.64 against 1.22 s | not understood | one measurement on a shared node; the benchmarks load matrices into memory as callers do |
 | Prefetch depth from the expected length of the row's part in this block ((row end − cursor) × the block's share of the remaining entries, 1-32 lines) plus each row's end stored in processing order (one random `indptr` read less per row visit) | Fat copy 1.09-1.11 s both ways; K562 OVR copy 6.7 s against 5.6-5.9 s (alternated twice) | dropped | deeper prefetch hurts K562: up to 8 rows × 15+ lines × 2 arrays in flight compete with the scattered stores for L1 and the miss buffers (likely; not measured with counters) |
 | The row-end array alone, prefetch back to 8 lines | plane node: inside ±10 % noise. Zen 4 dev node, 3 rounds alternated: Fat copy 0.90-0.92 against 0.90-0.91 s, K562 4.29-4.36 against 4.29-4.35 s | dropped | no effect: the `indptr` prefetch of the row 8 ahead already hides that read |
+| Software write-combining: each gene's levels collect in a 64-byte line buffer (bg x 64 B per thread), a full line goes to the stream with one non-temporal store (no read-for-ownership, one TLB access per 32 values), partial first and last lines with plain stores | same bytes (Fat, 1 and 3 threads). Zen 4 dev node, 1 thread, 3 rounds alternated: Fat copy 0.90-0.91 → 0.96 s, K562 OVR copy 4.37-4.43 → 4.66-4.71 s; count phase unchanged | dropped | 6 % slower: the scattered stores are not where the copy waits (the write heads, 570-3,500 lines, stay in L1/L2); the buffer adds a load, a store and a branch that mispredicts once per line. Not tried at a full node, where memory bandwidth could change the picture; a full node's copy is likely not bandwidth-bound either (Rome, K562 OVR at 32 threads: 0.43 s in all; at the copy's 1-thread share of 63 % that is about 33 GB/s of reads, against 204 GB/s peak of the node's 8 channels) |
+| 2 MB pages for the stream again, on the quiet Zen 4 dev node (`posix_memalign` 2 MB + `madvise(MADV_HUGEPAGE)`; THP `madvise`, defrag `always` there too) | 1 thread, 3 rounds alternated: Fat copy 0.90-0.91 → 0.87-0.88 s (−3.5 %, total −2 %), K562 OVR copy 4.29-4.36 → 4.26-4.34 s (no change) | dropped | the plane-node result holds on a quiet node: a small gain where a block has thousands of write heads (Fat, 3,500 genes per block), none with 570 (K562). Under 2 % of a run, for code that asks the kernel for huge pages on nodes whose defrag setting compacts memory in the page fault |
 
 Remaining cost of the copy at 1 thread: about 5 ns per stored value (K562 5.9 s for 1.12 G). At 8 threads K562
-copy is about 1.4 s, a 4x speed-up only.
+copy is about 1.4 s, a 4x speed-up only. A perf profile (Zen 4 dev node, Fat, 1 thread;
+the node's perf has no hardware counters, so timer samples with some skid) puts 43 % of the copy loop's samples on
+the instruction after the store into the stream and 10 % on the software prefetch of the row's values: the loop
+waits on memory (a store waits for its address translation before it retires; a prefetch waits for a free miss
+buffer). With write-combining and huge pages both giving little, the waits are most likely the reads: each row is
+visited once per block for a short run (Fat about 250 values, 1 KB of indices and 1 KB of values) starting at a
+random address, too short for the hardware prefetcher to get ahead. Pass 0, which reads whole rows, takes
+0.8 ns per value against the copy's 3.8 ns (Zen 4).
 
 ## Pass 0 (entries per chunk and gene)
 
