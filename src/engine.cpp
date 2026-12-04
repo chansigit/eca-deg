@@ -410,19 +410,21 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                 const V* x = data + r * m.ld;
                 for (int64_t j = 0; j < ng; ++j) cc[j] += x[j] != 0;
             } else {
-                const int64_t a = ptr[r], b = ptr[r + 1];
+                const int64_t a = ptr[r], b = ptr[r + 1], n = b - a;
                 cur[p] = a;
-                int64_t prev = -1;
-                for (int64_t q = a; q < b; ++q) {
-                    const int64_t j = static_cast<int64_t>(idx[q]);
-                    if (j < 0 || j >= ng) {
-                        err |= E_INDEX;
-                        continue;
-                    }
-                    if (j <= prev) err |= E_UNSORTED;
-                    prev = j;
-                    cc[j]++;
+                if (n <= 0) continue;
+                const I* ix = idx + a;
+                int bad = 0;  // strictly increasing (a vector loop), so only the ends need a range check
+                for (int64_t q = 1; q < n; ++q) bad |= ix[q] <= ix[q - 1];
+                if (bad) {
+                    err |= E_UNSORTED;
+                    continue;
                 }
+                if (ix[0] < 0 || static_cast<int64_t>(ix[n - 1]) >= ng) {
+                    err |= E_INDEX;
+                    continue;
+                }
+                for (int64_t q = 0; q < n; ++q) cc[ix[q]]++;
             }
         }
     }
