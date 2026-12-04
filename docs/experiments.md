@@ -89,9 +89,26 @@ copy is about 1.4 s, a 4x speed-up only.
 The copy's prefetch rows and lines and the counting weight are run-time settings (`ECA_DEG_PF`, `ECA_DEG_PL`,
 `ECA_DEG_CW`; 0 = the build's value `ED_PF`, `ED_PL`, `COUNT_WEIGHT`), so one build can be swept on every CPU
 (`bench/tune.py`, `bench/job_tune.sh`): PF 4/8/16 x PL 4/8/16, CW 1/2/3/4/6, block 2^25..2^28, on Fat (one MSP round)
-and K562 (OVR, OVO), at 1 thread and every core, 3 rounds in turns. Submitted 12-03 for Rome (znver2), Zen 4
-Siena (znver4) and Skylake 5118 (skx); results pending. Values that differ from Rome's go into `setup.py` as
-per-build macros.
+and K562 (OVR, OVO), at 1 thread and every core, 3 rounds in turns, on a whole node. Values that differ from
+Rome's go into `setup.py` as per-build macros.
+
+**Rome (EPYC 7502, 32 cores, znver2; job 54648642, 12-04):** medians of 3.
+
+| | Fat MSP round | K562 OVR | K562 OVO |
+|---|---|---|---|
+| defaults, 1 thread | 2.13 s | 8.51 s | 10.27 s |
+| defaults, 32 threads | 0.12 s (17.6x) | 0.43 s (19.8x) | 0.49 s (21x) |
+| prefetch PF 4/8/16 x PL 4/8 | within 1 % | within 1 % | within 1 % |
+| PL 16 | +3 % | +4 % | +3 % |
+| CW 1 / 2-4 / 6 (1 thread) | +4 % / best / +5 % | +9 % / best / same | +9 % / best / same |
+| block 2^25 / 2^26 / 2^27 / 2^28 (1 thread) | 2.10 / 2.17 / 2.53 / 3.21 s | 9.25 / 8.55 / 8.32 / 8.40 s | 11.01 / 10.32 / 10.09 / 10.16 s |
+
+The defaults (PF 8, PL 8, CW 2) are the best setting or within noise of it. The block optimum of both data sets
+is about 420 values per row (Fat 2^25, K562 2^27) against the rule's 256: 2 % at 1 thread, nothing at 32
+threads, for 50 % more copy buffer (K562 159 → 240 MB); the rule stays. Earlier "8 threads only 4.3x" on the
+shared plane node was the node, not the engine.
+
+Zen 4 Siena (znver4) and Skylake 5118 (skx): queued.
 
 ## Ideas weighed and not tried
 
