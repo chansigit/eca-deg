@@ -141,6 +141,16 @@ Zen 4 Siena (znver4): the first job (54648644, sh04-01n27) measured nothing: its
 took 80 min with 10 s of CPU in all (the node waited on its file system) and the job hit its time limit.
 Resubmitted on the build with `level_fast`, that node excluded.
 
+## Memory for speed
+
+What extra memory could buy, measured where possible (Fat: 242 M stored values, CSR input 1.94 GB).
+
+| Memory | Speed | Measurement | Verdict |
+|---|---|---|---|
+| Larger copy buffer (blocks) | Rome, 1 thread: Fat best at 2^25 (64 MB, 2.10 s against 2.13 s by the default rule), slower above (2^27: 2.53 s); K562 2^27 (256 MB) 2 % faster than the rule's 159 MB, 2^28 slower; at 32 threads no difference | tuning job 54648642 (Per-CPU tuning) | the rule stays: more buffer buys at most 2 % |
+| A cache of the whole transposed matrix in cell order, any grouping: level (u16) + row (u32) per value, 6 bytes, 75 % of the CSR input (Fat 1.45 GB; peak 3.33 GB with the input) | a call from the cache: per gene a histogram pass and a pass of per-group sums, the group looked up per value. Rome, 1 thread, Fat every group against the rest: r1.0 1.25 → 0.93 s, r2.0 1.31 → 0.72 s (1.3-1.8x); building the cache (a plain transpose) 5.3 s | `mb/cache.cpp` in the run directory; z identical to the engine's for both clusterings | not built: a hit is not much faster than a whole call, because looking up each value's group costs about what the copy saves. A transposition shared by both clusterings in one call (no memory) does better: pass 0 + copy once, 0.25 + 0.74 + 0.26 + 0.31 = 1.56 s for both against 2.56 s in two calls |
+| A cache of the engine's own stream for one grouping (2 bytes per value, 25 % of the input, Fat 0.48 GB) | a hit runs only the count phase: Fat 0.26-0.31 of 1.25-1.31 s (4-5x) | from the phase times | not built: eca-rsi puts all comparisons of a clustering into one call, so a second call with the same grouping is rare (check_deg runs in another process) |
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |
