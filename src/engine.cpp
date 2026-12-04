@@ -14,6 +14,7 @@
 #include <omp.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -97,8 +98,14 @@ inline u32 level_of(double x, double lpu, int& err) {
     return q + static_cast<u32>(q == 0 && x != 0);
 }
 
+#ifndef COUNT_WEIGHT
+#define COUNT_WEIGHT 2
+#endif
+constexpr int64_t PF = 8, PL = 8;  // prefetch PL lines of the row PF positions ahead
+
 struct Scratch {
-    Buf<int32_t> h, w, hr, wr, ha;
+    Buf<int32_t> h, w, hr, wr, ha;  // per level; kept zero between genes, except w and wr
+    Buf<int32_t> hg;                // the counting mode: one histogram per group
     bool ensure(int64_t levels) {
         return h.grow_zero(levels) && w.grow_zero(levels) && hr.grow_zero(levels) && wr.grow_zero(levels) &&
                ha.grow_zero(levels);
@@ -111,39 +118,71 @@ struct Ctx {
     int64_t N, C, G;
     const int64_t* size;  // rows per group
     bool tie;
+    bool small;  // N < 2^21: every tie sum fits in int64
     double lpu;
+    int mode;  // 0: per gene the cheaper of walking and counting, 1: walk, 2: count
 };
 
-// All comparisons for one gene. s: its levels, groups in order; go[g]..go[g+1]: group g's run in s.
-void gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u32 base, int64_t j) {
-    const Tests& t = *c.t;
-    const int64_t N = c.N, C = c.C;
-    int64_t L = 0;
-    for (int64_t e = 0; e < len; ++e) L = s[e] > L ? s[e] : L;
-    double* z = c.o->z + j * C;
-    int32_t* nz1 = c.o->nz1 + j * C;
-    int32_t* nz2 = c.o->nz2 + j * C;
-    float* m1 = c.o->mean1 + j * C;
-    float* m2 = c.o->mean2 + j * C;
+inline void put(const Ctx& c, int64_t j, int32_t ci, int64_t u2, int64_t na, int64_t nr, u128 ties, int64_t nz,
+                int64_t nzr, int64_t ls, int64_t lsr) {
+    const int64_t e = j * c.C + ci;
+    c.o->z[e] = zscore(u2, na, nr, ties, c.tie);
+    c.o->nz1[e] = static_cast<int32_t>(nz);
+    c.o->nz2[e] = static_cast<int32_t>(nzr);
+    c.o->mean1[e] = static_cast<float>(static_cast<double>(ls) / (c.lpu * static_cast<double>(na)));
+    c.o->mean2[e] = static_cast<float>(static_cast<double>(lsr) / (c.lpu * static_cast<double>(nr)));
+}
 
+// Sum of t^3 - t over the levels of a histogram (b == nullptr) or of the sum of two.
+inline u128 tie_sum(const int32_t* a, const int32_t* b, int64_t n, bool small) {
+    if (small) {
+        int64_t acc = 0;
+        if (b)
+            for (int64_t l = 0; l < n; ++l) {
+                const int64_t x = static_cast<int64_t>(a[l]) + b[l];
+                acc += x * x * x - x;
+            }
+        else
+            for (int64_t l = 0; l < n; ++l) {
+                const int64_t x = a[l];
+                acc += x * x * x - x;
+            }
+        return static_cast<u128>(acc);
+    }
+    u128 acc = 0;
+    for (int64_t l = 0; l < n; ++l) {
+        const int64_t x = static_cast<int64_t>(a[l]) + (b ? b[l] : 0);
+        if (x > 1) acc += f3(x);
+    }
+    return acc;
+}
+
+// Prefix weights w[l] = 2 * (rows below l) + (rows at l) of histogram h over [0, n); returns sum of l * h[l].
+inline int64_t weights(const int32_t* h, int32_t* w, int64_t n) {
+    int64_t below = 0, ls = 0;
+    for (int64_t l = 0; l < n; ++l) {
+        const int64_t k = h[l];
+        w[l] = static_cast<int32_t>(2 * below + k);
+        below += k;
+        ls += l * k;
+    }
+    return ls;
+}
+
+// Walking: each comparison reads the entries of its groups.
+void gene_walk(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u32 base, int64_t j, int64_t L) {
+    const Tests& t = *c.t;
+    const int64_t N = c.N, Lp = L + 1;
     if (t.n_rest > 0) {  // against the rest: one histogram of every included row
         int32_t* h = S.h.p;
         int32_t* w = S.w.p;
         for (int64_t e = 0; e < len; ++e) h[s[e]]++;
         h[0] += static_cast<int32_t>(N - len);
-        int64_t below = 0, lsum = 0;
-        u128 ties = 0;
-        for (int64_t l = 0; l <= L; ++l) {
-            const int64_t k = h[l];
-            w[l] = static_cast<int32_t>(2 * below + k);
-            below += k;
-            lsum += l * k;
-            if (c.tie && k > 1) ties += f3(k);
-        }
+        const int64_t lsum = weights(h, w, Lp);
+        const u128 ties = c.tie ? tie_sum(h, nullptr, Lp, c.small) : 0;
         const int64_t nztot = N - h[0];
         for (int32_t i = 0; i < t.n_rest; ++i) {
-            const int32_t ci = t.rest[i];
-            const int32_t g = t.target[ci];
+            const int32_t ci = t.rest[i], g = t.target[ci];
             const int64_t a = go[g] - base, b = go[g + 1] - base;
             int64_t u2 = 0, nz = 0, ls = 0;
             for (int64_t e = a; e < b; ++e) {
@@ -154,15 +193,10 @@ void gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
             }
             const int64_t na = c.size[g], nr = N - na;
             u2 += (na - (b - a)) * static_cast<int64_t>(w[0]) - na * na;
-            z[ci] = zscore(u2, na, nr, ties, c.tie);
-            nz1[ci] = static_cast<int32_t>(nz);
-            nz2[ci] = static_cast<int32_t>(nztot - nz);
-            m1[ci] = static_cast<float>(static_cast<double>(ls) / (c.lpu * static_cast<double>(na)));
-            m2[ci] = static_cast<float>(static_cast<double>(lsum - ls) / (c.lpu * static_cast<double>(nr)));
+            put(c, j, ci, u2, na, nr, ties, nz, nztot - nz, ls, lsum - ls);
         }
-        std::memset(h, 0, (L + 1) * sizeof(int32_t));
+        std::memset(h, 0, Lp * sizeof(int32_t));
     }
-
     for (int32_t jb = 0; jb < t.n_jobs; ++jb) {  // against a set of groups
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
@@ -176,19 +210,11 @@ void gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
             runs += b - a;
         }
         hr[0] += static_cast<int32_t>(nr - runs);
-        int64_t below = 0, lsr = 0;
-        u128 tiesr = 0;
-        for (int64_t l = 0; l <= L; ++l) {
-            const int64_t k = hr[l];
-            wr[l] = static_cast<int32_t>(2 * below + k);
-            below += k;
-            lsr += l * k;
-            if (c.tie && k > 1) tiesr += f3(k);
-        }
+        const int64_t lsr = weights(hr, wr, Lp);
+        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lp, c.small) : 0;
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
-            const int32_t ci = t.job_cmp[m];
-            const int32_t g = t.target[ci];
+            const int32_t ci = t.job_cmp[m], g = t.target[ci];
             const int64_t a = go[g] - base, b = go[g + 1] - base;
             const int64_t na = c.size[g];
             int64_t u2 = 0, nz = 0, ls = 0;
@@ -200,7 +226,7 @@ void gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
             }
             u2 += (na - (b - a)) * static_cast<int64_t>(wr[0]);
             u128 ties = tiesr;
-            if (c.tie) {  // tie terms of the pooled histogram: change only at the levels the group has
+            if (c.tie) {  // the pooled tie terms change only at the levels the group has
                 for (int64_t e = a; e < b; ++e) ha[s[e]]++;
                 ha[0] += static_cast<int32_t>(na - (b - a));
                 ties += f3(hr[0] + ha[0]) - f3(hr[0]);
@@ -213,14 +239,107 @@ void gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
                     }
                 }
             }
-            z[ci] = zscore(u2, na, nr, ties, c.tie);
-            nz1[ci] = static_cast<int32_t>(nz);
-            nz2[ci] = static_cast<int32_t>(nzr);
-            m1[ci] = static_cast<float>(static_cast<double>(ls) / (c.lpu * static_cast<double>(na)));
-            m2[ci] = static_cast<float>(static_cast<double>(lsr) / (c.lpu * static_cast<double>(nr)));
+            put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
-        std::memset(hr, 0, (L + 1) * sizeof(int32_t));
+        std::memset(hr, 0, Lp * sizeof(int32_t));
     }
+}
+
+// Counting: one histogram per group, then every comparison works on histograms only (dense genes).
+bool gene_count(const Ctx& c, Scratch& S, const u16* s, const u32* go, u32 base, int64_t j, int64_t L) {
+    const Tests& t = *c.t;
+    const int64_t N = c.N, G = c.G, Lp = L + 1;
+    if (S.hg.n < G * Lp && !S.hg.alloc(G * Lp, false)) return false;
+    int32_t* hg = S.hg.p;
+    std::memset(hg, 0, G * Lp * sizeof(int32_t));
+    for (int64_t g = 0; g < G; ++g) {
+        int32_t* hh = hg + g * Lp;
+        const int64_t a = go[g] - base, b = go[g + 1] - base;
+        for (int64_t e = a; e < b; ++e) hh[s[e]]++;
+        hh[0] += static_cast<int32_t>(c.size[g] - (b - a));
+    }
+    if (t.n_rest > 0) {
+        int32_t* h = S.h.p;
+        int32_t* w = S.w.p;
+        for (int64_t g = 0; g < G; ++g) {
+            const int32_t* hh = hg + g * Lp;
+            for (int64_t l = 0; l < Lp; ++l) h[l] += hh[l];
+        }
+        const int64_t lsum = weights(h, w, Lp);
+        const u128 ties = c.tie ? tie_sum(h, nullptr, Lp, c.small) : 0;
+        const int64_t nztot = N - h[0];
+        for (int32_t i = 0; i < t.n_rest; ++i) {
+            const int32_t ci = t.rest[i], g = t.target[ci];
+            const int32_t* hh = hg + g * Lp;
+            int64_t u2 = 0, ls = 0;
+            for (int64_t l = 0; l < Lp; ++l) {
+                u2 += static_cast<int64_t>(hh[l]) * w[l];
+                ls += l * hh[l];
+            }
+            const int64_t na = c.size[g], nr = N - na, nz = na - hh[0];
+            put(c, j, ci, u2 - na * na, na, nr, ties, nz, nztot - nz, ls, lsum - ls);
+        }
+        std::memset(h, 0, Lp * sizeof(int32_t));
+    }
+    for (int32_t jb = 0; jb < t.n_jobs; ++jb) {
+        int32_t* hr = S.hr.p;
+        int32_t* wr = S.wr.p;
+        int64_t nr = 0;
+        for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
+            const int32_t g = t.job_ref[m];
+            const int32_t* hh = hg + g * Lp;
+            for (int64_t l = 0; l < Lp; ++l) hr[l] += hh[l];
+            nr += c.size[g];
+        }
+        const int64_t lsr = weights(hr, wr, Lp);
+        const int64_t nzr = nr - hr[0];
+        for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
+            const int32_t ci = t.job_cmp[m], g = t.target[ci];
+            const int32_t* hh = hg + g * Lp;
+            int64_t u2 = 0, ls = 0;
+            for (int64_t l = 0; l < Lp; ++l) {
+                u2 += static_cast<int64_t>(hh[l]) * wr[l];
+                ls += l * hh[l];
+            }
+            const int64_t na = c.size[g], nz = na - hh[0];
+            const u128 ties = c.tie ? tie_sum(hr, hh, Lp, c.small) : 0;
+            put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
+        }
+        std::memset(hr, 0, Lp * sizeof(int32_t));
+    }
+    return true;
+}
+
+// All comparisons for one gene. s: its levels, groups in order; go[g]..go[g+1]: group g's run in s.
+bool gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u32 base, int64_t j) {
+    const Tests& t = *c.t;
+    u16 mx = 0;
+    for (int64_t e = 0; e < len; ++e) mx = s[e] > mx ? s[e] : mx;
+    const int64_t L = mx, Lp = L + 1;
+    int mode = c.mode;
+    if (mode == 0) {  // entry steps against level steps, which vectorize: COUNT_WEIGHT / 8 of an entry step
+        const int64_t k = c.tie ? 2 : 1;
+        int64_t walk = 0, count = 2 * len + c.G * Lp;
+        if (t.n_rest > 0) {
+            walk += 2 * len + 2 * Lp;
+            count += c.G * Lp + 2 * Lp + 2 * t.n_rest * Lp;
+        }
+        for (int32_t jb = 0; jb < t.n_jobs; ++jb) {
+            for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m)
+                walk += go[t.job_ref[m] + 1] - go[t.job_ref[m]];
+            walk += 2 * Lp;
+            count += (t.job_ref_ptr[jb + 1] - t.job_ref_ptr[jb] + 2) * Lp;
+            for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
+                const int32_t g = t.target[t.job_cmp[m]];
+                walk += k * (go[g + 1] - go[g]);
+                count += (k + 1) * Lp;
+            }
+        }
+        mode = count * COUNT_WEIGHT < walk * 8 ? 2 : 1;
+    }
+    if (mode == 2) return gene_count(c, S, s, go, base, j, L);
+    gene_walk(c, S, s, len, go, base, j, L);
+    return true;
 }
 
 template <class V, class I>
@@ -231,6 +350,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     const I* idx = static_cast<const I*>(m.indices);
     const int64_t* ptr = m.indptr;
     const double lpu = t.levels_per_unit;
+    double tm[5] = {omp_get_wtime(), 0, 0, 0, 0};  // start, pass 0, blocks: copy, count
 
     // 1. included rows in group order
     Buf<int64_t> gstart, size, pos, perm;
@@ -270,6 +390,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     if (!cnt.alloc(static_cast<int64_t>(T) * ng, true) || !tot.alloc(ng, false)) return E_MEMORY;
     if (!m.dense && !cur.alloc(N, false)) return E_MEMORY;
     int err = 0;
+    tm[1] = omp_get_wtime();
 #pragma omp parallel num_threads(T) reduction(| : err)
     {
         const int k = omp_get_thread_num();
@@ -297,6 +418,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         }
     }
     if (err) return err;
+    tm[1] = omp_get_wtime() - tm[1];
 #pragma omp parallel for num_threads(T) schedule(static)
     for (int64_t j = 0; j < ng; ++j) {
         int64_t run = 0;
@@ -336,9 +458,10 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         return E_MEMORY;
     Scratch* scratch = new (std::nothrow) Scratch[T];
     if (!scratch) return E_MEMORY;
-    const Ctx ctx{&t, &o, N, t.n_comp, G, size.p, t.tie_correct, lpu};
+    const Ctx ctx{&t, &o, N, t.n_comp, G, size.p, t.tie_correct, N < (int64_t(1) << 21), lpu, t.mode};
 
     for (int64_t ib = 0; ib < nb && !err; ++ib) {
+        double t0 = omp_get_wtime();
         const int64_t j0 = blk[ib], j1 = blk[ib + 1], bg = j1 - j0;
         boff[0] = 0;
         for (int64_t jj = 0; jj < bg; ++jj) boff[jj + 1] = boff[jj] + tot[j0 + jj];
@@ -370,6 +493,14 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                         }
                     }
                 } else {
+                    if (p + PF < chunk[k + 1]) {  // the row PF positions ahead: its cursor targets
+                        const int64_t c2 = cur[p + PF];
+                        for (int pl = 0; pl < PL; ++pl) {
+                            __builtin_prefetch(idx + c2 + 16 * pl);
+                            __builtin_prefetch(data + c2 + 16 * pl);
+                        }
+                        __builtin_prefetch(ptr + perm[p + PF] + 1);
+                    }
                     int64_t q = cur[p];
                     const int64_t b = ptr[r + 1];
                     for (; q < b; ++q) {
@@ -387,6 +518,8 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         if (err) break;
         for (int64_t jj = 0; jj < bg; ++jj) goff[jj * (G + 1) + G] = static_cast<u32>(boff[jj + 1]);
 
+        double t1 = omp_get_wtime();
+        tm[2] += t1 - t0;
         int bad = 0;
 #pragma omp parallel num_threads(T) reduction(| : bad)
         {
@@ -395,13 +528,18 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
 #pragma omp for schedule(dynamic, 1)
             for (int64_t jj = 0; jj < bg; ++jj) {
                 if (bad) continue;
-                gene(ctx, S, stream.p + boff[jj], boff[jj + 1] - boff[jj], goff.p + jj * (G + 1),
-                     static_cast<u32>(boff[jj]), j0 + jj);
+                if (!gene(ctx, S, stream.p + boff[jj], boff[jj + 1] - boff[jj], goff.p + jj * (G + 1),
+                          static_cast<u32>(boff[jj]), j0 + jj))
+                    bad |= E_MEMORY;
             }
         }
         err |= bad;
+        tm[3] += omp_get_wtime() - t1;
     }
     delete[] scratch;
+    if (t.profile)
+        std::fprintf(stderr, "eca_deg: %d threads, %lld rows, %lld genes, %lld blocks: total %.3fs, pass 0 %.3fs, copy %.3fs, count %.3fs\n",
+                     T, (long long)N, (long long)ng, (long long)nb, omp_get_wtime() - tm[0], tm[1], tm[2], tm[3]);
     return err;
 }
 

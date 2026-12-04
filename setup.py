@@ -1,5 +1,8 @@
 # The engine (src/engine.cpp) is compiled once per CPU family, each into its own namespace; src/dispatch.cpp picks
 # one at run time. Every build: -O3, no fast-math, no FMA contraction (-ffp-contract=off): all give the same bytes.
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 from Cython.Build import cythonize
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
@@ -12,21 +15,22 @@ VARIANTS = [
     ("k_skx", "-march=skylake-avx512"),
     ("k_znver4", "-march=znver4"),
 ]
-COMMON = ["-O3", "-std=c++17", "-fopenmp", "-ffp-contract=off", "-fno-math-errno", "-fvisibility=hidden",
-          "-fvisibility-inlines-hidden", "-g0"]
+COMMON = ["-O3", "-std=c++17", "-fopenmp", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fvisibility=hidden",
+          "-fvisibility-inlines-hidden", os.environ.get("ECA_DEG_DEBUG", "-g0")]  # ECA_DEG_DEBUG=-g for profiling
 
 
 class BuildExt(build_ext):
     def build_extension(self, ext):
-        objects = []
-        for ns, march in VARIANTS:
-            objects += self.compiler.compile(["src/engine.cpp"], output_dir=f"{self.build_temp}/{ns}",
-                                             macros=[("ED_NS", ns)], include_dirs=["src"],
-                                             extra_postargs=COMMON + [march])
-        ext.extra_objects = objects
+        def one(variant):
+            ns, march = variant
+            return self.compiler.compile(["src/engine.cpp"], output_dir=f"{self.build_temp}/{ns}",
+                                         macros=[("ED_NS", ns)], include_dirs=["src"], extra_postargs=COMMON + [march])
+
+        with ThreadPoolExecutor(len(VARIANTS)) as pool:  # the six compiles at once
+            ext.extra_objects = [o for objs in pool.map(one, VARIANTS) for o in objs]
         super().build_extension(ext)
 
 
-ext = Extension("eca_deg._core", ["eca_deg/_core.pyx", "src/dispatch.cpp"], include_dirs=["src"], language="c++",
+ext = Extension("eca_deg._core", ["eca_deg/_core.pyx", "src/dispatch.cpp", "src/table.cpp"], include_dirs=["src"], language="c++", depends=["src/engine.cpp", "src/eca_deg.hpp"],
                 extra_compile_args=COMMON + ["-march=x86-64"], extra_link_args=["-fopenmp"])
 setup(ext_modules=cythonize([ext], language_level=3), cmdclass={"build_ext": BuildExt})

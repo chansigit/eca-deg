@@ -10,10 +10,14 @@ import os
 
 import numpy as np
 
-from ._core import engine_name, run_engine
+from ._core import engine_name, make_table, run_engine
 
 __version__ = "0.1.0"
 __all__ = ["Result", "engine_name", "wilcoxon"]
+
+
+def _cpus():
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
 
 
 def _addr(a):
@@ -175,6 +179,8 @@ def wilcoxon(
         levels_per_unit=float(levels_per_unit),
         n_threads=int(n_threads),
         block_entries=int(block_entries),
+        profile=bool(os.environ.get("ECA_DEG_PROFILE")),
+        mode=int(os.environ.get("ECA_DEG_MODE", 0)),  # 1 walk, 2 count: tests and benchmarks
     )
     args.update({name: _addr(a) for name, a in arr.items()})
     args.update({name: _addr(a) for name, a in out.items()})
@@ -249,29 +255,31 @@ class Result:
     def pvals_adj(self):
         return _bh(self.pvals)
 
-    def table(self, top_n=50, full=False, names=None):
-        """Long table: per comparison its genes by z, highest first (ties by gene index); top_n rows, or all."""
+    def table(self, top_n=50, full=False, names=None, n_threads=None):
+        """Long table: per comparison its genes by z, highest first (ties by gene index); top_n rows, or all.
+        pval_adj is Benjamini-Hochberg over all genes of the comparison."""
         import pandas as pd
 
-        z = self.z
-        C, G = z.shape
-        order = np.argsort(-z, axis=1, kind="stable")
-        if not full:
-            order = order[:, : min(top_n, G)]
-        k = order.shape[1]
-        p = self.pvals
-        pick = lambda a: np.take_along_axis(a, order, axis=1).ravel()  # noqa: E731
-        genes = order.ravel()
-        return pd.DataFrame(
-            {
-                "comparison": np.repeat(np.arange(C), k),
-                "rank": np.tile(np.arange(k), C),
-                "gene": np.asarray(names)[genes] if names is not None else genes,
-                "z": pick(z),
-                "pval": pick(p),
-                "pval_adj": pick(_bh(p)),
-                "logfc": pick(self.logfc),
-                "pct1": pick(self.pct1),
-                "pct2": pick(self.pct2),
-            }
-        )
+        G, C = self._z.shape
+        k = G if full else min(int(top_n), G)
+        cols = {name: np.empty((C, k)) for name in ("oz", "p", "padj", "logfc", "pct1", "pct2")}
+        gene = np.empty((C, k), np.int32)
+        n1 = np.ascontiguousarray(self.n1, np.int64)
+        n2 = np.ascontiguousarray(self.n2, np.int64)
+        args = dict(z=_addr(self._z), nz1=_addr(self._nz1), nz2=_addr(self._nz2), mean1=_addr(self._m1),
+                    mean2=_addr(self._m2), n1=_addr(n1), n2=_addr(n2), n_genes=G, n_comp=C, k=k,
+                    n_threads=int(n_threads or _cpus()), gene=_addr(gene), **{n: _addr(a) for n, a in cols.items()})
+        if C and k:
+            make_table(args)
+        genes = gene.ravel()
+        return pd.DataFrame({
+            "comparison": np.repeat(np.arange(C), k),
+            "rank": np.tile(np.arange(k), C),
+            "gene": np.asarray(names)[genes] if names is not None else genes,
+            "z": cols["oz"].ravel(),
+            "pval": cols["p"].ravel(),
+            "pval_adj": cols["padj"].ravel(),
+            "logfc": cols["logfc"].ravel(),
+            "pct1": cols["pct1"].ravel(),
+            "pct2": cols["pct2"].ravel(),
+        })

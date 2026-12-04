@@ -32,6 +32,8 @@ struct Tests {
     double levels_per_unit = 100.0;
     int n_threads = 1;
     int64_t block_entries = int64_t(1) << 24;
+    bool profile = false;  // phase times to stderr
+    int mode = 0;          // per gene: 0 the cheaper way, 1 walk the entries, 2 count per group (tests)
 };
 
 // Results, gene-major: element [gene * n_comp + comparison].
@@ -46,6 +48,20 @@ struct Out {
 // Error bits a kernel returns.
 enum : int { E_UNSORTED = 1, E_INDEX = 2, E_NEGATIVE = 4, E_RANGE = 8, E_MEMORY = 16 };
 constexpr int MAX_LEVEL = 65535;
+
+struct TableIn {  // the engine's results (gene-major) and group sizes
+    const double* z;
+    const int32_t *nz1, *nz2;
+    const float *mean1, *mean2;
+    const int64_t *n1, *n2;  // [n_comp]
+    int64_t n_genes, n_comp, k;
+    int n_threads;
+};
+struct TableOut {  // [n_comp][k]
+    int32_t* gene;
+    double *z, *p, *padj, *logfc, *pct1, *pct2;
+};
+void table(const TableIn&, const TableOut&);
 
 using RunFn = int (*)(const Matrix&, const Tests&, const Out&);
 const char* kernel_name();

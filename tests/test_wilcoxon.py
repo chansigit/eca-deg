@@ -228,6 +228,20 @@ def test_same_bytes_for_threads_blocks_layouts_and_types():
     assert outputs(eca_deg.wilcoxon(ro, codes, COMPARISONS)) == base
 
 
+def test_walking_and_counting_give_the_same_bytes():
+    dense, codes = data(n=800, g=50, seed=8, density=0.6)
+    X = sp.csr_matrix(dense)
+    for tie in (True, False):
+        got = []
+        for mode in ("1", "2", "0"):
+            os.environ["ECA_DEG_MODE"] = mode
+            try:
+                got.append(outputs(eca_deg.wilcoxon(X, codes, COMPARISONS, tie_correct=tie, n_threads=3)))
+            finally:
+                del os.environ["ECA_DEG_MODE"]
+        assert got[0] == got[1] == got[2]
+
+
 def runnable_variants():
     out = []
     for name in ("sse2", "avx2", "znver2", "avx512", "skx", "znver4"):
@@ -275,3 +289,10 @@ def test_table_and_bh():
     np.testing.assert_allclose(res.pvals_adj[0][o], want)
     full = res.table(full=True)
     assert len(full) == 3 * dense.shape[1]
+    c, g = full["comparison"].to_numpy(), full["gene"].to_numpy()
+    np.testing.assert_array_equal(full["z"], res.z[c, g])
+    np.testing.assert_allclose(full["pval"], res.pvals[c, g], rtol=1e-12)  # libm erfc vs scipy erfc
+    np.testing.assert_allclose(full["pval_adj"], res.pvals_adj[c, g], rtol=1e-12)
+    np.testing.assert_allclose(full["logfc"], res.logfc[c, g], rtol=1e-12)
+    np.testing.assert_array_equal(full["pct1"], res.pct1[c, g])
+    np.testing.assert_array_equal(full["pct2"], res.pct2[c, g])

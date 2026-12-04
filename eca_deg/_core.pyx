@@ -28,6 +28,8 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         double levels_per_unit
         int n_threads
         int64_t block_entries
+        cbool profile
+        int mode
 
     cdef cppclass Out:
         double* z
@@ -36,6 +38,27 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         float* mean1
         float* mean2
 
+    cdef cppclass TableIn:
+        const double* z
+        const int32_t* nz1
+        const int32_t* nz2
+        const float* mean1
+        const float* mean2
+        const int64_t* n1
+        const int64_t* n2
+        int64_t n_genes, n_comp, k
+        int n_threads
+
+    cdef cppclass TableOut:
+        int32_t* gene
+        double* z
+        double* p
+        double* padj
+        double* logfc
+        double* pct1
+        double* pct2
+
+    void table(const TableIn&, const TableOut&) except +
     const char* kernel_name() except +
     void run(const Matrix&, const Tests&, const Out&) except +
 
@@ -64,7 +87,7 @@ def run_engine(dict a):
     t.job_cmp_ptr = <const int64_t*><size_t>a["job_cmp_ptr"]
     t.job_cmp = <const int32_t*><size_t>a["job_cmp"]
     t.tie_correct = a["tie_correct"]; t.levels_per_unit = a["levels_per_unit"]
-    t.n_threads = a["n_threads"]; t.block_entries = a["block_entries"]
+    t.n_threads = a["n_threads"]; t.block_entries = a["block_entries"]; t.profile = a["profile"]; t.mode = a["mode"]
     o.z = <double*><size_t>a["z"]
     o.nz1 = <int32_t*><size_t>a["nz1"]
     o.nz2 = <int32_t*><size_t>a["nz2"]
@@ -72,3 +95,25 @@ def run_engine(dict a):
     o.mean2 = <float*><size_t>a["mean2"]
     with nogil:
         run(m, t, o)
+
+
+def make_table(dict a):
+    cdef TableIn i
+    cdef TableOut o
+    i.z = <const double*><size_t>a["z"]
+    i.nz1 = <const int32_t*><size_t>a["nz1"]
+    i.nz2 = <const int32_t*><size_t>a["nz2"]
+    i.mean1 = <const float*><size_t>a["mean1"]
+    i.mean2 = <const float*><size_t>a["mean2"]
+    i.n1 = <const int64_t*><size_t>a["n1"]
+    i.n2 = <const int64_t*><size_t>a["n2"]
+    i.n_genes = a["n_genes"]; i.n_comp = a["n_comp"]; i.k = a["k"]; i.n_threads = a["n_threads"]
+    o.gene = <int32_t*><size_t>a["gene"]
+    o.z = <double*><size_t>a["oz"]
+    o.p = <double*><size_t>a["p"]
+    o.padj = <double*><size_t>a["padj"]
+    o.logfc = <double*><size_t>a["logfc"]
+    o.pct1 = <double*><size_t>a["pct1"]
+    o.pct2 = <double*><size_t>a["pct2"]
+    with nogil:
+        table(i, o)
