@@ -96,6 +96,44 @@ inline uint64_t level_fast(double x, double lpu, __m128d& vmin) {
     return static_cast<uint64_t>(_mm_cvttsd_si64(_mm_max_sd(one, v)));  // max_sd(a, b) is b when either is NaN
 }
 
+// The copy's main path: levels of ED_VW values at once (a native vector of doubles: 8 with AVX-512, 4 with AVX;
+// GCC splits wider generic vectors into scalars there), the same operations as level_fast, so the same levels.
+// NaN and values past the levels clamp to MAX_LEVEL + 2, so a bad value shows as a level above MAX_LEVEL; vmin keeps
+// the lowest x. The baseline build has no vector path.
+#if defined(__AVX512F__)
+#define ED_VW 8
+#elif defined(__AVX__)
+#define ED_VW 4
+#endif
+#ifdef ED_VW
+typedef double vd __attribute__((vector_size(8 * ED_VW)));
+typedef float vf __attribute__((vector_size(4 * ED_VW)));
+typedef int32_t vi __attribute__((vector_size(4 * ED_VW)));
+
+inline vd load_v(const double* x) {
+    vd v;
+    std::memcpy(&v, x, sizeof v);
+    return v;
+}
+
+inline vd load_v(const float* x) {
+    vf v;
+    std::memcpy(&v, x, sizeof v);
+    return __builtin_convertvector(v, vd);
+}
+
+template <class V>
+inline vi level_v(const V* x, double lpu, vd& vmin) {
+    const vd xd = load_v(x), zero = {}, one = zero + 1.0, lim = zero + (MAX_LEVEL + 2.0);
+    vd v = xd * lpu + 0.5;
+    v = v < lim ? v : lim;  // NaN and +inf: lim
+    const vd lo = xd != zero ? one : zero;
+    v = v > lo ? v : lo;
+    vmin = xd < vmin ? xd : vmin;
+    return __builtin_convertvector(v, vi);
+}
+#endif
+
 inline u32 level_of(double x, double lpu, int& err) {
     const double v = x * lpu;
     if (!(v >= 0.0)) {
@@ -521,6 +559,10 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
             u32 ml = 0;
             uint64_t mlu = 0;
             __m128d vmin = _mm_setzero_pd();
+#ifdef ED_VW
+            vd vminv = {};
+            vi vml = {};
+#endif
             for (int64_t p = chunk[k]; p < chunk[k + 1]; ++p) {
                 while (g < G && gstart[g] == p) {  // group g starts here: remember where, in every gene
                     u32* gg = goff.p + g;
@@ -548,6 +590,18 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                     }
                     int64_t q = cur[p];
                     const int64_t b = ptr[r + 1];
+#ifdef ED_VW
+                    // 8 at a time while the 8th is still in the block (indices rise within a row), then one by one
+                    while (q + 8 <= b && static_cast<int64_t>(idx[q + 7]) < j1) {
+                        for (int h = 0; h < 8; h += ED_VW) {
+                            const vi l = level_v(data + q + h, lpu, vminv);
+                            vml = l > vml ? l : vml;
+                            for (int i = 0; i < ED_VW; ++i)
+                                s[f[static_cast<int64_t>(idx[q + h + i]) - j0]++] = static_cast<u16>(l[i]);
+                        }
+                        q += 8;
+                    }
+#endif
                     for (; q < b; ++q) {
                         const int64_t j = static_cast<int64_t>(idx[q]);
                         if (j >= j1) break;
@@ -558,6 +612,12 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                     cur[p] = q;
                 }
             }
+#ifdef ED_VW
+            for (int i = 0; i < ED_VW; ++i) {
+                if (static_cast<uint64_t>(vml[i]) > mlu) mlu = static_cast<uint64_t>(vml[i]);
+                if (vminv[i] < 0.0) suspect = 1;
+            }
+#endif
             if (mlu > static_cast<uint64_t>(MAX_LEVEL) || _mm_cvtsd_f64(vmin) < 0.0) suspect = 1;
             ml = static_cast<u32>(mlu < static_cast<uint64_t>(MAX_LEVEL) ? mlu : MAX_LEVEL);
             maxl = static_cast<int>(ml);
