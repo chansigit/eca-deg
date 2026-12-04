@@ -296,3 +296,19 @@ def test_table_and_bh():
     np.testing.assert_allclose(full["logfc"], res.logfc[c, g], rtol=1e-12)
     np.testing.assert_array_equal(full["pct1"], res.pct1[c, g])
     np.testing.assert_array_equal(full["pct2"], res.pct2[c, g])
+
+
+def test_table_ties_and_zeros():
+    """Duplicated genes tie in |z| and all-zero genes have z = 0: the table's BH skips both (same result)."""
+    dense, codes = data(seed=11)
+    dense = np.hstack([dense, dense[:, :6], dense[:, :3], np.zeros((dense.shape[0], 4), dense.dtype)])
+    res = eca_deg.wilcoxon(sp.csr_matrix(dense), codes, COMPARISONS)
+    assert (res.z == 0).any()
+    full = res.table(full=True)
+    c, g = full["comparison"].to_numpy(), full["gene"].to_numpy()
+    np.testing.assert_allclose(full["pval_adj"], res.pvals_adj[c, g], rtol=1e-12)
+    for k in (1, 7, dense.shape[1] - 1):
+        top = res.table(top_n=k)
+        want = full[full["rank"] < k].reset_index(drop=True)
+        np.testing.assert_array_equal(top["gene"], want["gene"])
+        np.testing.assert_array_equal(top["pval_adj"], want["pval_adj"])
