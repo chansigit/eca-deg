@@ -111,7 +111,14 @@ is about 420 values per row (Fat 2^25, K562 2^27) against the rule's 256: 2 % at
 threads, for 50 % more copy buffer (K562 159 → 240 MB); the rule stays. Earlier "8 threads only 4.3x" on the
 shared plane node was the node, not the engine.
 
-Zen 4 Siena (znver4) and Skylake 5118 (skx): queued.
+**Skylake-SP (Xeon Gold 5118, 2 x 12 cores, skx; job 54648645, 12-04):** defaults 1 thread / 24 threads: Fat
+2.32 / 0.20 s (11.5x), K562 OVR 9.9 / 0.70 s (14x), OVO 11.8 / 0.79 s (15x). The noise is about ±3 % ("CW 2" is
+the default setting and came out −2.6 % to +0.4 % from it). Nothing beats the defaults beyond that: PL 4 is 2-3 %
+faster on K562 but 5 % slower on Fat at 24 threads. The same settings lose as on Rome (PL 16, CW 1: 6-18 %), and
+large blocks lose more (2^28: +70-90 % on Fat; 1 MB L2). Defaults kept. Per core the scaling is like Rome's
+(about 60 % of linear).
+
+Zen 4 Siena (znver4): queued.
 
 ## Ideas weighed and not tried
 
