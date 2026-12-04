@@ -85,7 +85,7 @@ def wilcoxon(
     tie_correct=True,
     levels_per_unit=100,
     n_threads=None,
-    block_entries=1 << 24,
+    block_entries=None,
 ):
     """Rank-sum tests of groups of cells, for every gene.
 
@@ -95,6 +95,8 @@ def wilcoxon(
     comparisons: list of (group, reference); reference None = every other included cell, an int = that group, an
        iterable = those groups. Default: every non-empty group against the rest.
     n_threads: default the CPUs this process may use. Results do not depend on it.
+    block_entries: values copied per pass (2 bytes each); default 256 per row, between 2^24 and 2^27. Results do not
+       depend on it.
     """
     mat, keep = _matrix(X)
     codes = np.asarray(codes)
@@ -166,6 +168,8 @@ def wilcoxon(
             if hasattr(os, "sched_getaffinity")
             else os.cpu_count()
         )
+    if block_entries is None:  # long runs per row and pass; the copy buffer stays at 32-256 MB
+        block_entries = min(max(256 * mat["n_rows"], 1 << 24), 1 << 27)
     ccodes = np.ascontiguousarray(ccodes, dtype=np.int32)
     args = dict(
         mat,

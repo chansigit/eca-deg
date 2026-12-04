@@ -218,26 +218,35 @@ void gene_walk(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* g
             const int64_t a = go[g] - base, b = go[g + 1] - base;
             const int64_t na = c.size[g];
             int64_t u2 = 0, nz = 0, ls = 0;
-            for (int64_t e = a; e < b; ++e) {
+            for (int64_t e = a; e < b; ++e) {  // ha: the group's own histogram, for the tie terms
                 const int64_t l = s[e];
                 u2 += wr[l];
                 nz += l != 0;
                 ls += l;
+                ha[l]++;
             }
             u2 += (na - (b - a)) * static_cast<int64_t>(wr[0]);
             u128 ties = tiesr;
-            if (c.tie) {  // the pooled tie terms change only at the levels the group has
-                for (int64_t e = a; e < b; ++e) ha[s[e]]++;
-                ha[0] += static_cast<int32_t>(na - (b - a));
-                ties += f3(hr[0] + ha[0]) - f3(hr[0]);
-                ha[0] = 0;
-                for (int64_t e = a; e < b; ++e) {
-                    const int64_t l = s[e];
-                    if (ha[l]) {
-                        ties += f3(hr[l] + ha[l]) - f3(hr[l]);
-                        ha[l] = 0;
-                    }
+            // the pooled tie terms change only at the levels the group has; the walk also clears ha
+            ha[0] += static_cast<int32_t>(na - (b - a));
+            if (c.tie && c.small) {
+                int64_t d = 0;
+                for (int64_t e = a - 1; e < b; ++e) {  // e = a - 1: level 0
+                    const int64_t l = e < a ? 0 : s[e];
+                    const int64_t y = hr[l], x = y + ha[l];
+                    d += (x * x * x - x) - (y * y * y - y);
+                    ha[l] = 0;  // a level counts once
                 }
+                ties += static_cast<u128>(d);
+            } else if (c.tie) {
+                for (int64_t e = a - 1; e < b; ++e) {
+                    const int64_t l = e < a ? 0 : s[e];
+                    if (ha[l]) ties += f3(hr[l] + ha[l]) - f3(hr[l]);
+                    ha[l] = 0;
+                }
+            } else {
+                ha[0] = 0;
+                for (int64_t e = a; e < b; ++e) ha[s[e]] = 0;
             }
             put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
