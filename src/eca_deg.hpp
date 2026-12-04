@@ -1,0 +1,54 @@
+// eca-deg: Wilcoxon rank-sum tests for every comparison of a clustering in one pass over the matrix.
+// Expression values become fixed-point levels (round(levels_per_unit * x), a nonzero value at least level 1), so
+// each gene's ranks come from counting levels instead of sorting.
+#pragma once
+#include <cstdint>
+
+namespace ed {
+
+// Cells x genes. CSR (indices sorted within each row) or dense row-major; float32 or float64 values.
+struct Matrix {
+    int64_t n_rows = 0, n_cols = 0;
+    bool dense = false, f64 = false, idx64 = false;
+    const void* data = nullptr;
+    const void* indices = nullptr;    // CSR: int32 or int64
+    const int64_t* indptr = nullptr;  // CSR: n_rows + 1
+    int64_t ld = 0;                   // dense: elements from one row to the next
+};
+
+struct Tests {
+    const int32_t* codes = nullptr;  // per row: its group 0..n_groups-1, or -1 = not in any test
+    int32_t n_groups = 0;            // every group has at least one row
+    int32_t n_comp = 0;
+    const int32_t* target = nullptr;  // [n_comp] the tested group of each comparison
+    int32_t n_rest = 0;               // comparisons against all other included rows
+    const int32_t* rest = nullptr;
+    int32_t n_jobs = 0;  // comparisons against a set of groups, one job per distinct set
+    const int64_t* job_ref_ptr = nullptr;
+    const int32_t* job_ref = nullptr;  // the groups of each set
+    const int64_t* job_cmp_ptr = nullptr;
+    const int32_t* job_cmp = nullptr;  // the comparisons of each set
+    bool tie_correct = true;
+    double levels_per_unit = 100.0;
+    int n_threads = 1;
+    int64_t block_entries = int64_t(1) << 24;
+};
+
+// Results, gene-major: element [gene * n_comp + comparison].
+struct Out {
+    double* z = nullptr;
+    int32_t* nz1 = nullptr;  // nonzero cells in the tested group
+    int32_t* nz2 = nullptr;  // nonzero cells in the reference
+    float* mean1 = nullptr;  // mean of the levels / levels_per_unit
+    float* mean2 = nullptr;
+};
+
+// Error bits a kernel returns.
+enum : int { E_UNSORTED = 1, E_INDEX = 2, E_NEGATIVE = 4, E_RANGE = 8, E_MEMORY = 16 };
+constexpr int MAX_LEVEL = 65535;
+
+using RunFn = int (*)(const Matrix&, const Tests&, const Out&);
+const char* kernel_name();
+void run(const Matrix&, const Tests&, const Out&);  // throws std::invalid_argument / std::bad_alloc
+
+}  // namespace ed

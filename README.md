@@ -1,0 +1,33 @@
+# eca-deg
+
+Wilcoxon rank-sum tests for single-cell clusters: every comparison of a clustering (each group against the rest,
+or against a set of reference groups) in one pass over the expression matrix, built for the ECA project.
+
+```python
+import eca_deg
+res = eca_deg.wilcoxon(X, codes, [(0, None), (1, None), (3, (0, 2))], n_threads=8)
+res.z, res.pvals, res.pvals_adj, res.logfc, res.pct1, res.pct2   # comparisons x genes
+res.table(top_n=50, names=var_names)                             # long table, genes by z within each comparison
+```
+
+- `X`: cells x genes, scipy CSR (indices sorted within each row) or a dense array, log-normalized values. The
+  matrix is not copied.
+- `codes`: per cell its group 0..k-1, or -1 for a cell that takes part in no test.
+- Values are compared as fixed-point levels, `round(100 * x)` (half up; a nonzero value is at least level 1;
+  `levels_per_unit` changes the 100): two cells tie when their values agree to two decimals. Ranks then come from
+  counting levels instead of sorting.
+- The test is the normal approximation of the Mann-Whitney U, tie-corrected (`tie_correct=True`), no continuity
+  correction; `pvals_adj` is Benjamini-Hochberg over all genes of a comparison; `logfc` is
+  `log2((expm1(mean1) + 1e-9) / (expm1(mean2) + 1e-9))` of the level means; `pct1`/`pct2` count nonzero cells.
+- Results do not depend on the number of threads or on the CPU.
+
+## Build
+
+The engine (`src/engine.cpp`) is compiled six times (baseline x86-64, AVX2, Zen 2, AVX-512, Skylake-SP, Zen 4);
+`src/dispatch.cpp` picks one at import for the CPU it runs on, `ECA_DEG_ARCH=<name>` forces one. All builds use
+`-ffp-contract=off` and no fast-math, and give the same bytes.
+
+```bash
+pip install .            # or: python setup.py build_ext --inplace
+python -m pytest tests
+```

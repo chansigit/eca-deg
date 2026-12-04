@@ -1,0 +1,7 @@
+build/
+dist/
+*.egg-info/
+*.so
+eca_deg/_core.cpp
+__pycache__/
+.pytest_cache/
