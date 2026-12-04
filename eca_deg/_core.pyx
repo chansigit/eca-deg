@@ -30,6 +30,7 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         int64_t block_entries
         cbool profile
         int mode
+        int prefetch_rows, prefetch_lines, count_weight
 
     cdef cppclass Out:
         double* z
@@ -88,6 +89,7 @@ def run_engine(dict a):
     t.job_cmp = <const int32_t*><size_t>a["job_cmp"]
     t.tie_correct = a["tie_correct"]; t.levels_per_unit = a["levels_per_unit"]
     t.n_threads = a["n_threads"]; t.block_entries = a["block_entries"]; t.profile = a["profile"]; t.mode = a["mode"]
+    t.prefetch_rows = a["prefetch_rows"]; t.prefetch_lines = a["prefetch_lines"]; t.count_weight = a["count_weight"]
     o.z = <double*><size_t>a["z"]
     o.nz1 = <int32_t*><size_t>a["nz1"]
     o.nz2 = <int32_t*><size_t>a["nz2"]

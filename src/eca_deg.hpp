@@ -34,6 +34,8 @@ struct Tests {
     int64_t block_entries = int64_t(1) << 24;
     bool profile = false;  // phase times to stderr
     int mode = 0;          // per gene: 0 the cheaper way, 1 walk the entries, 2 count per group (tests)
+    // Tuning (benchmarks): 0 = the value tuned for this build (ED_PF, ED_PL, COUNT_WEIGHT in engine.cpp)
+    int prefetch_rows = 0, prefetch_lines = 0, count_weight = 0;
 };
 
 // Results, gene-major: element [gene * n_comp + comparison].

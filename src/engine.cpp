@@ -98,10 +98,16 @@ inline u32 level_of(double x, double lpu, int& err) {
     return q + static_cast<u32>(q == 0 && x != 0);
 }
 
-#ifndef COUNT_WEIGHT
+// Tuned per build (setup.py may define them per CPU; Tests can override them for tuning runs):
+#ifndef COUNT_WEIGHT  // a level step costs COUNT_WEIGHT / 8 of an entry step (choice of walking or counting)
 #define COUNT_WEIGHT 2
 #endif
-constexpr int64_t PF = 8, PL = 8;  // prefetch PL lines of the row PF positions ahead
+#ifndef ED_PF  // the copy prefetches ED_PL lines of the row ED_PF positions ahead
+#define ED_PF 8
+#endif
+#ifndef ED_PL
+#define ED_PL 8
+#endif
 
 struct Scratch {
     Buf<int32_t> h, w, hr, wr, ha;  // per level; kept zero between genes, except w and wr
@@ -344,7 +350,7 @@ bool gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
                 count += (k + 1) * Lp;
             }
         }
-        mode = count * COUNT_WEIGHT < walk * 8 ? 2 : 1;
+        mode = count * (t.count_weight > 0 ? t.count_weight : COUNT_WEIGHT) < walk * 8 ? 2 : 1;
     }
     if (mode == 2) return gene_count(c, S, s, go, base, j, L);
     gene_walk(c, S, s, len, go, base, j, L);
@@ -471,6 +477,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     if (!scratch) return E_MEMORY;
     const Ctx ctx{&t, &o, N, t.n_comp, G, size.p, t.tie_correct, N < (int64_t(1) << 21), lpu, t.mode};
 
+    const int64_t PF = t.prefetch_rows > 0 ? t.prefetch_rows : ED_PF, PL = t.prefetch_lines > 0 ? t.prefetch_lines : ED_PL;
     for (int64_t ib = 0; ib < nb && !err; ++ib) {
         double t0 = omp_get_wtime();
         const int64_t j0 = blk[ib], j1 = blk[ib + 1], bg = j1 - j0;
@@ -506,7 +513,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
                 } else {
                     if (p + PF < chunk[k + 1]) {  // the row PF positions ahead: its cursor targets
                         const int64_t c2 = cur[p + PF];
-                        for (int pl = 0; pl < PL; ++pl) {
+                        for (int64_t pl = 0; pl < PL; ++pl) {
                             __builtin_prefetch(idx + c2 + 16 * pl);
                             __builtin_prefetch(data + c2 + 16 * pl);
                         }

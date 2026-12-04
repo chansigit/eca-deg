@@ -15,4 +15,5 @@ environment variables, except where a script records how its data was made on th
 | `job_bench.sh` | the Slurm job that runs the whole comparison (K562 and Fat) on one node from a frozen snapshot (Sherlock paths) |
 | `acc_k562.py` | exact (unquantized) z of every perturbation vs control by searchsorted, against eca-deg, ties corrected and not |
 | `tbl_time.py` | times `Result.table` at one thread and saves it, for before/after comparisons |
+| `tune.py`, `job_tune.sh` | per-CPU tuning sweep (prefetch rows x lines, counting weight, block size) and its Slurm job |
 | `table_sort.cpp` | microbenchmark: radix + insertion sort of \|z\| against `std::sort` |

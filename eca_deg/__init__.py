@@ -185,6 +185,10 @@ def wilcoxon(
         block_entries=int(block_entries),
         profile=bool(os.environ.get("ECA_DEG_PROFILE")),
         mode=int(os.environ.get("ECA_DEG_MODE", 0)),  # 1 walk, 2 count: tests and benchmarks
+        # tuning runs (0 = this CPU build's tuned value): rows and lines the copy prefetches, weight of counting
+        prefetch_rows=int(os.environ.get("ECA_DEG_PF", 0)),
+        prefetch_lines=int(os.environ.get("ECA_DEG_PL", 0)),
+        count_weight=int(os.environ.get("ECA_DEG_CW", 0)),
     )
     args.update({name: _addr(a) for name, a in arr.items()})
     args.update({name: _addr(a) for name, a in out.items()})

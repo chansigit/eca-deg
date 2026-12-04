@@ -5,3 +5,4 @@ dist/
 eca_deg/_core.cpp
 __pycache__/
 .pytest_cache/
+.nfs*
