@@ -64,6 +64,9 @@ struct Buf {  // a malloc'ed array; zero-filled on request
 };
 
 inline int64_t imax(int64_t a, int64_t b) { return a > b ? a : b; }
+// a product of two values that fit in 32 bits, written so that the compiler sees it: one vpmuludq per lane where
+// AVX2 has no 64-bit multiply (Rome), instead of three and the shifts of a full 64 x 64 product
+inline uint64_t mulw(uint64_t a, uint64_t b) { return static_cast<uint64_t>(static_cast<uint32_t>(a)) * static_cast<uint32_t>(b); }
 
 inline u128 f3(int64_t t) {  // t^3 - t, the tie term of t equal values
     const u128 x = static_cast<u128>(static_cast<uint64_t>(t));
@@ -166,6 +169,7 @@ struct Scratch {
     Buf<int32_t> h, w, hr, wr, ha;  // per level; kept zero between genes, except w and wr
     Buf<int32_t> hf, wf;            // the histogram of every included row and its weights (hf zero between genes)
     Buf<int32_t> hg;                // the counting mode: one histogram per cluster
+    Buf<int64_t> lq;                // and each cluster's sum of levels
     bool full = false;              // hf holds this gene's histogram
     int64_t f_lsum = 0, f_nz = 0;
     u128 f_ties = 0;
@@ -186,6 +190,7 @@ struct Ctx {
     const uint8_t* one;   // per grouping: all its clusters are single runs
     bool tie;
     bool small;  // N < 2^21: every tie sum fits in int64
+    bool tiny;   // N < 2^17: every tie sum is an integer below 2^53, exact in doubles in any order
     double lpu;
     int mode;  // 0: per gene and grouping the cheaper of walking and counting, 1: walk, 2: count
 };
@@ -222,7 +227,24 @@ inline void put(const Ctx& c, int64_t j, int32_t ci, int64_t u2, int64_t na, int
 }
 
 // Sum of t^3 - t over the levels of a histogram (b == nullptr) or of the sum of two.
-inline u128 tie_sum(const int32_t* a, const int32_t* b, int64_t n, bool small) {
+inline u128 tie_sum(const int32_t* a, const int32_t* b, int64_t n, bool small, bool tiny) {
+    if (tiny) {  // vector doubles: AVX2 has no 64-bit integer multiply, so int64 cubes cost five multiplies a lane
+        double acc = 0;
+        if (b) {
+#pragma omp simd reduction(+ : acc)
+            for (int64_t l = 0; l < n; ++l) {
+                const double x = static_cast<double>(a[l] + b[l]);
+                acc += x * x * x - x;
+            }
+        } else {
+#pragma omp simd reduction(+ : acc)
+            for (int64_t l = 0; l < n; ++l) {
+                const double x = static_cast<double>(a[l]);
+                acc += x * x * x - x;
+            }
+        }
+        return static_cast<u128>(static_cast<int64_t>(acc));
+    }
     if (small) {
         int64_t acc = 0;
         if (b)
@@ -245,21 +267,31 @@ inline u128 tie_sum(const int32_t* a, const int32_t* b, int64_t n, bool small) {
     return acc;
 }
 
-// Prefix weights w[l] = 2 * (rows below l) + (rows at l) of histogram h over [0, n); returns sum of l * h[l].
-inline int64_t weights(const int32_t* h, int32_t* w, int64_t n) {
-    int64_t below = 0, ls = 0;
-    for (int64_t l = 0; l < n; ++l) {
-        const int64_t k = h[l];
-        w[l] = static_cast<int32_t>(2 * below + k);
-        below += k;
-        ls += l * k;
+// Prefix weights w[l] = 2 * (rows below l) + (rows at l) = 2 * (inclusive prefix) - h[l] of histogram h over
+// [0, n), four levels at a time: the prefix of four in two shifted adds, then the running total of the levels
+// before them (a scalar loop carried `below` through one add per level). 2N must fit in int32.
+inline void weights(const int32_t* h, int32_t* w, int64_t n) {
+    __m128i carry = _mm_setzero_si128();  // 2 * rows below these four, in every lane
+    int64_t l = 0;
+    for (; l + 4 <= n; l += 4) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h + l));
+        __m128i p = _mm_add_epi32(x, _mm_slli_si128(x, 4));
+        p = _mm_add_epi32(p, _mm_slli_si128(p, 8));
+        const __m128i p2 = _mm_add_epi32(p, p);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(w + l), _mm_add_epi32(carry, _mm_sub_epi32(p2, x)));
+        carry = _mm_add_epi32(carry, _mm_shuffle_epi32(p2, 0xFF));
     }
-    return ls;
+    int32_t below2 = _mm_cvtsi128_si32(carry);
+    for (; l < n; ++l) {
+        w[l] = below2 + h[l];
+        below2 += 2 * h[l];
+    }
 }
 
 // The histogram of grouping k's rows ("the rest" of its comparisons), its weights and sums. A grouping of every
 // included row shares one per gene (S.hf), made by the first that needs it; others build theirs in S.h (cleared by
-// the caller). fill(h) adds the grouping's rows to h, except the zeros that are not stored.
+// the caller). fill(h, ls) adds the grouping's rows to h, except the zeros that are not stored, and their levels to
+// ls; it returns the number of stored entries.
 struct Uni {
     const int32_t* w;
     int64_t lsum, nz;
@@ -271,9 +303,11 @@ Uni universe(const Ctx& c, Scratch& S, int32_t k, int64_t Lp, F fill) {
     if (all && S.full) return {S.wf.p, S.f_lsum, S.f_nz, S.f_ties};
     int32_t* h = all ? S.hf.p : S.h.p;
     int32_t* w = all ? S.wf.p : S.w.p;
-    const int64_t st = fill(h);
+    int64_t ls = 0;
+    const int64_t st = fill(h, ls);
     h[0] += static_cast<int32_t>(c.uN[k] - st);
-    const Uni u{w, weights(h, w, Lp), c.uN[k] - h[0], c.tie ? tie_sum(h, nullptr, Lp, c.small) : 0};
+    weights(h, w, Lp);
+    const Uni u{w, ls, c.uN[k] - h[0], c.tie ? tie_sum(h, nullptr, Lp, c.small, c.tiny) : 0};
     if (all) {
         S.full = true;
         S.f_lsum = u.lsum;
@@ -290,16 +324,22 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
     const Tests& t = *c.t;
     const int64_t Lp = L + 1;
     if (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1]) {  // against the rest: one histogram of the grouping's rows
-        const Uni U = universe(c, S, k, Lp, [&](int32_t* h) -> int64_t {
+        const Uni U = universe(c, S, k, Lp, [&](int32_t* h, int64_t& ls) -> int64_t {
             if (c.uN[k] == c.N) {
-                for (int64_t e = 0; e < len; ++e) h[s[e]]++;
+                for (int64_t e = 0; e < len; ++e) {
+                    h[s[e]]++;
+                    ls += s[e];
+                }
                 return len;
             }
             int64_t st = 0;
             for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q)
                 runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
                     st += pe - p;
-                    for (; p != pe; ++p) h[*p]++;
+                    for (; p != pe; ++p) {
+                        h[*p]++;
+                        ls += *p;
+                    }
                 });
             return st;
         });
@@ -326,17 +366,20 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
         int32_t* ha = S.ha.p;
-        int64_t nr = 0, rs = 0;
+        int64_t nr = 0, rs = 0, lsr = 0;
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
             runs<ONE>(c, t.job_ref[m], s, go, base, [&](const u16* p, const u16* pe) {
                 rs += pe - p;
-                for (; p != pe; ++p) hr[*p]++;
+                for (; p != pe; ++p) {
+                    hr[*p]++;
+                    lsr += *p;
+                }
             });
             nr += c.size[t.job_ref[m]];
         }
         hr[0] += static_cast<int32_t>(nr - rs);
-        const int64_t lsr = weights(hr, wr, Lp);
-        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lp, c.small) : 0;
+        weights(hr, wr, Lp);
+        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lp, c.small, c.tiny) : 0;
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
             const int32_t ci = t.job_cmp[m], q = t.target[ci];
@@ -410,34 +453,38 @@ template <bool ONE>
 bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go, u32 base, int64_t j, int64_t L) {
     const Tests& t = *c.t;
     const int64_t Lp = L + 1, q0 = t.gr_ptr[k], nk = t.gr_ptr[k + 1] - q0;
-    if (S.hg.n < nk * Lp && !S.hg.alloc(nk * Lp, false)) return false;
+    if ((S.hg.n < nk * Lp && !S.hg.alloc(nk * Lp, false)) || (S.lq.n < nk && !S.lq.alloc(nk, false))) return false;
     int32_t* hg = S.hg.p;
+    int64_t* lq = S.lq.p;
     std::memset(hg, 0, nk * Lp * sizeof(int32_t));
     for (int64_t q = q0; q < q0 + nk; ++q) {
         int32_t* hh = hg + (q - q0) * Lp;
-        int64_t sc = 0;
+        int64_t sc = 0, ls = 0;  // the level sum here, not as l * hh[l] in the comparisons (a 64-bit product)
         runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
             sc += pe - p;
-            for (; p != pe; ++p) hh[*p]++;
+            for (; p != pe; ++p) {
+                hh[*p]++;
+                ls += *p;
+            }
         });
         hh[0] += static_cast<int32_t>(c.size[q] - sc);
+        lq[q - q0] = ls;
     }
     if (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1]) {
-        const Uni U = universe(c, S, k, Lp, [&](int32_t* h) -> int64_t {
+        const Uni U = universe(c, S, k, Lp, [&](int32_t* h, int64_t& ls) -> int64_t {
             for (int64_t q = 0; q < nk; ++q) {
                 const int32_t* hh = hg + q * Lp;
                 for (int64_t l = 0; l < Lp; ++l) h[l] += hh[l];
+                ls += lq[q];
             }
             return c.uN[k];  // hg counts every row, the zeros that are not stored too
         });
         for (int64_t i = t.gr_rest_ptr[k]; i < t.gr_rest_ptr[k + 1]; ++i) {
             const int32_t ci = t.rest[i], q = t.target[ci];
             const int32_t* hh = hg + (q - q0) * Lp;
-            int64_t u2 = 0, ls = 0;
-            for (int64_t l = 0; l < Lp; ++l) {
-                u2 += static_cast<int64_t>(hh[l]) * U.w[l];
-                ls += l * hh[l];
-            }
+            uint64_t uu = 0;
+            for (int64_t l = 0; l < Lp; ++l) uu += mulw(hh[l], U.w[l]);
+            const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q - q0];
             const int64_t na = c.size[q], nr = c.uN[k] - na, nz = na - hh[0];
             put(c, j, ci, u2 - na * na, na, nr, U.ties, nz, U.nz - nz, ls, U.lsum - ls);
         }
@@ -446,25 +493,24 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
     for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
-        int64_t nr = 0;
+        int64_t nr = 0, lsr = 0;
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
             const int32_t q = t.job_ref[m];
             const int32_t* hh = hg + (q - q0) * Lp;
             for (int64_t l = 0; l < Lp; ++l) hr[l] += hh[l];
             nr += c.size[q];
+            lsr += lq[q - q0];
         }
-        const int64_t lsr = weights(hr, wr, Lp);
+        weights(hr, wr, Lp);
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
             const int32_t ci = t.job_cmp[m], q = t.target[ci];
             const int32_t* hh = hg + (q - q0) * Lp;
-            int64_t u2 = 0, ls = 0;
-            for (int64_t l = 0; l < Lp; ++l) {
-                u2 += static_cast<int64_t>(hh[l]) * wr[l];
-                ls += l * hh[l];
-            }
+            uint64_t uu = 0;
+            for (int64_t l = 0; l < Lp; ++l) uu += mulw(hh[l], wr[l]);
+            const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q - q0];
             const int64_t na = c.size[q], nz = na - hh[0];
-            const u128 ties = c.tie ? tie_sum(hr, hh, Lp, c.small) : 0;
+            const u128 ties = c.tie ? tie_sum(hr, hh, Lp, c.small, c.tiny) : 0;
             put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
         std::memset(hr, 0, Lp * sizeof(int32_t));
@@ -663,7 +709,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     }
     Scratch* scratch = new (std::nothrow) Scratch[T];
     if (!scratch) return E_MEMORY;
-    const Ctx ctx{&t, &o, N, C, csize.p, uN.p, clo.p, chi.p, one.p, t.tie_correct, N < (int64_t(1) << 21), lpu, t.mode};
+    const Ctx ctx{&t, &o, N, C, csize.p, uN.p, clo.p, chi.p, one.p, t.tie_correct, N < (int64_t(1) << 21), N < (int64_t(1) << 17), lpu, t.mode};
 
     const int64_t PF = t.prefetch_rows > 0 ? t.prefetch_rows : ED_PF, PL = t.prefetch_lines > 0 ? t.prefetch_lines : ED_PL;
     for (int64_t ib = 0; ib < nb && !err; ++ib) {
