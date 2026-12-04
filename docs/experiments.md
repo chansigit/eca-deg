@@ -12,6 +12,8 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 - **A quiet node, A/B alternated.** The first round of timings (12-03, before 20:15) ran while other processes
   had the shared node at load 130-150 and are void. Compare two builds by alternating them in one command
   (`old new old new`), never against a number from an earlier hour.
+- **Noise.** On the shared plane node a 1-thread K562 copy phase moved between 5.6 and 6.9 s within minutes while
+  other work ran; effects under about 10 % need a dedicated node (all cores of it requested).
 - **Same bytes.** Every kept change was checked against saved outputs (`cmp_ref.py` on Fat both clusterings,
   `DataFrame.equals` for tables) and the test suite. All kept changes gave identical bytes.
 - **Experiment copies.** Try changes in a copy of `src/` (the scratch `exp/` folder, imported through
@@ -52,6 +54,8 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 | Binary search for the block's end in the row, then levels of segments of 512 into a stack buffer, then the scatter (12-03 evening) | Fat copy 1.09 s against 1.08 s (alternated) | dropped | the search and the second pass cost what the vector levels save; the scatter and the row reads are the cost |
 | 2 MB pages for the stream (`madvise(MADV_HUGEPAGE)`, THP is `madvise` here) | Fat copy 1.05 against 1.08 s; K562 OVR copy 6.5-7.2 against 5.9 s | dropped | slightly helps the 42k-gene matrix, clearly hurts K562; the node's THP defrag is `always`, so faulting huge pages may compact memory. Not robust |
 | Matrix in anonymous memory (`np.load`) instead of a page-cache mapping (`mmap_mode="r"`), one run | copy 1.64 against 1.22 s | not understood | one measurement on a shared node; the benchmarks load matrices into memory as callers do |
+| Prefetch depth from the expected length of the row's part in this block ((row end − cursor) × the block's share of the remaining entries, 1-32 lines) plus each row's end stored in processing order (one random `indptr` read less per row visit) | Fat copy 1.09-1.11 s both ways; K562 OVR copy 6.7 s against 5.6-5.9 s (alternated twice) | dropped | deeper prefetch hurts K562: up to 8 rows × 15+ lines × 2 arrays in flight compete with the scattered stores for L1 and the miss buffers (likely; not measured with counters) |
+| The row-end array alone, prefetch back to 8 lines | K562 copy 6.15/6.49 s against 6.89/6.83 s, but the baseline itself moved from 5.6 to 6.9 s within minutes | inconclusive, not kept | the node carried a 4-thread job of ours and other users' work: ±10 % noise. Retry on a dedicated node if the copy is tuned again |
 
 Remaining cost of the copy at 1 thread: about 5 ns per stored value (K562 5.9 s for 1.12 G). At 8 threads K562
 copy is about 1.4 s, a 4x speed-up only.
@@ -60,7 +64,7 @@ copy is about 1.4 s, a 4x speed-up only.
 
 | Experiment | Result | Verdict | Why |
 |---|---|---|---|
-| Each row checked strictly increasing in one vector loop first, then only its first and last index against the range; the counting loop has no checks (9ede070) | K562 1 thread: 1.46 → 1.34 s (alternated twice) | kept | the per-value range and order branches leave the counting loop |
+| Each row checked strictly increasing in one vector loop first, then only its first and last index against the range; the counting loop has no checks (9ede070) | K562 1 thread: 1.46 → 1.34 s (alternated twice); Fat 0.30 → 0.25 s | kept | the per-value range and order branches leave the counting loop |
 
 ## Count phase (the per-gene kernel)
 
