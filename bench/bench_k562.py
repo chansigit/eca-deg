@@ -166,7 +166,7 @@ print(
             threads=T,
             import_s=round(t_import, 2),
             first_s=round(first, 3),
-            median_s=round(rest[len(rest) // 2], 3),
+            median_s=round(float(np.median(rest)), 3), min_s=round(rest[0], 3),
             cpu_s=round(sorted(r["cpu"] for r in runs)[len(runs) // 2], 2),
             mem_mb=round(max(r["mem"] for r in runs)),
             cells=X.shape[0],
