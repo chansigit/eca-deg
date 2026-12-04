@@ -629,13 +629,14 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     Buf<u32> goff;
     Buf<int64_t> boff;
     Buf<u32> fill;
-    const int64_t FS = (maxg + 15) / 16 * 16 + 16;  // u32 per thread: whole lines and one spare
+    const int64_t FS = (maxg + 1023) / 1024 * 1024;  // u32 per thread: whole 4 KB pages
     if (!stream.alloc(maxent, false) || !goff.alloc(maxg * (G + 1), false) || !boff.alloc(maxg + 1, false) ||
-        !fill.alloc(static_cast<int64_t>(T) * FS + 16, false))
+        !fill.alloc(static_cast<int64_t>(T) * FS + 1024, false))
         return E_MEMORY;
-    // each thread's write heads on cache lines of their own, a line apart: with adjacent heads a thread on
-    // another L3 slowed the copy of the chunk after it by 5-50 % (docs/experiments.md, copy scaling)
-    u32* const fb = reinterpret_cast<u32*>((reinterpret_cast<uintptr_t>(fill.p) + 63) & ~static_cast<uintptr_t>(63));
+    // each thread's write heads on pages of their own: the hardware prefetcher of the thread before pulled the
+    // next thread's heads into its cache, so that thread's stores waited for the line back, from another L3 at
+    // great cost (docs/experiments.md, copy across L3 domains); prefetchers do not cross a 4 KB page
+    u32* const fb = reinterpret_cast<u32*>((reinterpret_cast<uintptr_t>(fill.p) + 4095) & ~static_cast<uintptr_t>(4095));
     Buf<int64_t> csize, uN;  // rows per cluster and per grouping
     Buf<int32_t> clo, chi;
     const int64_t C = t.n_comp, K = t.n_groupings;
