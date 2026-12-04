@@ -75,7 +75,7 @@ void table(const TableIn& in, const TableOut& out) {
         for (int64_t t = 0; t < tiles; ++t) {
             const int64_t c0 = t * TB, nt = std::min(TB, C - c0);
             for (int64_t g = 0; g < m; ++g)  // the tile's columns, contiguous
-                for (int64_t i = 0; i < nt; ++i) zt[i * m + g] = in.z[g * C + c0 + i];
+                for (int64_t i = 0; i < nt; ++i) zt[i * m + g] = in.z[g * in.ld + c0 + i];
             for (int64_t i = 0; i < nt; ++i) {
                 const int64_t c = c0 + i;
                 const double* z = zt.data() + i * m;
@@ -98,7 +98,7 @@ void table(const TableIn& in, const TableOut& out) {
                 }
                 const double n1 = static_cast<double>(in.n1[c]), n2 = static_cast<double>(in.n2[c]);
                 for (int64_t r = 0; r < k; ++r) {
-                    const int64_t g = order[r], e = g * C + c, o = c * k + r;
+                    const int64_t g = order[r], e = g * in.ld + c, o = c * k + r;
                     const double zz = z[g], a = std::fabs(zz);
                     // last position whose |z| >= a: az is descending
                     const int64_t last =

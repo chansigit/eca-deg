@@ -20,12 +20,19 @@ struct Tests {
     const int32_t* codes = nullptr;  // per row: its group 0..n_groups-1, or -1 = not in any test
     int32_t n_groups = 0;            // every group has at least one row
     int32_t n_comp = 0;
-    const int32_t* target = nullptr;  // [n_comp] the tested group of each comparison
-    int32_t n_rest = 0;               // comparisons against all other included rows
-    const int32_t* rest = nullptr;
-    int32_t n_jobs = 0;  // comparisons against a set of groups, one job per distinct set
-    const int64_t* job_ref_ptr = nullptr;
-    const int32_t* job_ref = nullptr;  // the groups of each set
+    // Groupings (several clusterings, or one lineage each) share one pass over the matrix. Rows are ordered by their
+    // group: the distinct combination of their clusters (one grouping: its cluster), so a cluster is a set of groups.
+    int32_t n_clusters = 0;
+    const int64_t* cl_ptr = nullptr;  // [n_clusters + 1] into the ranges of cl_run
+    const int32_t* cl_run = nullptr;  // the groups of each cluster: ranges [cl_run[2m], cl_run[2m + 1]) of groups
+    int32_t n_groupings = 0;
+    const int64_t* gr_ptr = nullptr;       // [n_groupings + 1]: grouping k's clusters are gr_ptr[k]..gr_ptr[k + 1]
+    const int64_t* gr_rest_ptr = nullptr;  // [n_groupings + 1] into rest
+    const int64_t* gr_job_ptr = nullptr;   // [n_groupings + 1]: grouping k's jobs
+    const int32_t* target = nullptr;       // [n_comp] the tested cluster of each comparison
+    const int32_t* rest = nullptr;  // comparisons against every other row of their grouping, grouping by grouping
+    const int64_t* job_ref_ptr = nullptr;  // comparisons against a set of clusters, one job per distinct set
+    const int32_t* job_ref = nullptr;      // the clusters of each set
     const int64_t* job_cmp_ptr = nullptr;
     const int32_t* job_cmp = nullptr;  // the comparisons of each set
     bool tie_correct = true;
@@ -51,12 +58,13 @@ struct Out {
 enum : int { E_UNSORTED = 1, E_INDEX = 2, E_NEGATIVE = 4, E_RANGE = 8, E_MEMORY = 16 };
 constexpr int MAX_LEVEL = 65535;
 
-struct TableIn {  // the engine's results (gene-major) and group sizes
+struct TableIn {  // the engine's results (gene-major: [gene * ld + comparison]) and group sizes
     const double* z;
     const int32_t *nz1, *nz2;
     const float *mean1, *mean2;
     const int64_t *n1, *n2;  // [n_comp]
     int64_t n_genes, n_comp, k;
+    int64_t ld;  // elements from one gene to the next (n_comp, or more for a slice of a wider result)
     int n_threads;
 };
 struct TableOut {  // [n_comp][k]

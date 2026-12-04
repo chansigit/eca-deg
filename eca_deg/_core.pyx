@@ -16,10 +16,15 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
     cdef cppclass Tests:
         const int32_t* codes
         int32_t n_groups, n_comp
+        int32_t n_clusters
+        const int64_t* cl_ptr
+        const int32_t* cl_run
+        int32_t n_groupings
+        const int64_t* gr_ptr
+        const int64_t* gr_rest_ptr
+        const int64_t* gr_job_ptr
         const int32_t* target
-        int32_t n_rest
         const int32_t* rest
-        int32_t n_jobs
         const int64_t* job_ref_ptr
         const int32_t* job_ref
         const int64_t* job_cmp_ptr
@@ -47,7 +52,7 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         const float* mean2
         const int64_t* n1
         const int64_t* n2
-        int64_t n_genes, n_comp, k
+        int64_t n_genes, n_comp, k, ld
         int n_threads
 
     cdef cppclass TableOut:
@@ -80,9 +85,15 @@ def run_engine(dict a):
     m.ld = a["ld"]
     t.codes = <const int32_t*><size_t>a["codes"]
     t.n_groups = a["n_groups"]; t.n_comp = a["n_comp"]
+    t.n_clusters = a["n_clusters"]
+    t.cl_ptr = <const int64_t*><size_t>a["cl_ptr"]
+    t.cl_run = <const int32_t*><size_t>a["cl_run"]
+    t.n_groupings = a["n_groupings"]
+    t.gr_ptr = <const int64_t*><size_t>a["gr_ptr"]
+    t.gr_rest_ptr = <const int64_t*><size_t>a["gr_rest_ptr"]
+    t.gr_job_ptr = <const int64_t*><size_t>a["gr_job_ptr"]
     t.target = <const int32_t*><size_t>a["target"]
-    t.n_rest = a["n_rest"]; t.rest = <const int32_t*><size_t>a["rest"]
-    t.n_jobs = a["n_jobs"]
+    t.rest = <const int32_t*><size_t>a["rest"]
     t.job_ref_ptr = <const int64_t*><size_t>a["job_ref_ptr"]
     t.job_ref = <const int32_t*><size_t>a["job_ref"]
     t.job_cmp_ptr = <const int64_t*><size_t>a["job_cmp_ptr"]
@@ -109,7 +120,7 @@ def make_table(dict a):
     i.mean2 = <const float*><size_t>a["mean2"]
     i.n1 = <const int64_t*><size_t>a["n1"]
     i.n2 = <const int64_t*><size_t>a["n2"]
-    i.n_genes = a["n_genes"]; i.n_comp = a["n_comp"]; i.k = a["k"]; i.n_threads = a["n_threads"]
+    i.n_genes = a["n_genes"]; i.n_comp = a["n_comp"]; i.k = a["k"]; i.ld = a["ld"]; i.n_threads = a["n_threads"]
     o.gene = <int32_t*><size_t>a["gene"]
     o.z = <double*><size_t>a["oz"]
     o.p = <double*><size_t>a["p"]

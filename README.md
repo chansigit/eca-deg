@@ -13,6 +13,9 @@ res.table(top_n=50, names=var_names)                             # long table, g
 - `X`: cells x genes, scipy CSR (indices sorted within each row) or a dense array, log-normalized values. The
   matrix is not copied.
 - `codes`: per cell its group 0..k-1, or -1 for a cell that takes part in no test.
+- Several groupings in one pass: `codes` as a cells x K array (two clusterings, or one lineage per column) and
+  `comparisons` as a list of K lists (or None) return a list of K results, each the same bytes as a call with that
+  column alone; the matrix is read once.
 - Values are compared as fixed-point levels, `round(100 * x)` (half up; a nonzero value is at least level 1;
   `levels_per_unit` changes the 100): two cells tie when their values agree to two decimals. Ranks then come from
   counting levels instead of sorting.

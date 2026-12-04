@@ -77,6 +77,21 @@ def _as_set(ref):
     return tuple(sorted({int(r) for r in ref}))
 
 
+def _joint(cols):
+    """Joint groups of the columns' codes: the distinct rows with some code >= 0, in lexicographic order (one column:
+    its non-empty groups in order). Returns their codes (J x K) and each row's joint group (-1: in no grouping)."""
+    n, K = cols.shape
+    inc = (cols >= 0).any(axis=1)
+    sub = cols[inc].astype(np.int64) + 1  # 0 = not in that grouping
+    key, first = np.zeros(sub.shape[0], np.int64), np.zeros(0, np.int64)
+    for k in range(K):  # renumbered after each column, so the key stays below rows x groups
+        span = int(sub[:, k].max(initial=0)) + 1
+        _, first, key = np.unique(key * span + sub[:, k], return_index=True, return_inverse=True)
+    jcodes = np.full(n, -1, np.int32)
+    jcodes[inc] = key.ravel()
+    return sub[first] - 1, jcodes
+
+
 def wilcoxon(
     X,
     codes,
@@ -91,70 +106,100 @@ def wilcoxon(
 
     X: cells x genes, scipy.sparse CSR (indices sorted within rows; other sparse formats are converted) or a dense
        array; non-negative values (log-normalized expression).
-    codes: per cell, its group 0..k-1, or -1 for a cell in no test (neither group nor reference).
-    comparisons: list of (group, reference); reference None = every other included cell, an int = that group, an
-       iterable = those groups. Default: every non-empty group against the rest.
+    codes: per cell, its group 0..k-1, or -1 for a cell in no test (neither group nor reference). A cells x K array
+       holds K groupings (e.g. two clusterings, or one lineage per column): all are tested in one pass over X, and
+       the result is a list of K Results, each the same as a call with that column alone.
+    comparisons: list of (group, reference); reference None = every other cell of the grouping, an int = that
+       group, an iterable = those groups. Default: every non-empty group against the rest. With K groupings, a list
+       of K such lists (or None).
     n_threads: default the CPUs this process may use. Results do not depend on it.
     block_entries: values copied per pass (2 bytes each); default 256 per row, between 2^24 and 2^27. Results do not
        depend on it.
     """
     mat, keep = _matrix(X)
     codes = np.asarray(codes)
-    if codes.ndim != 1 or codes.shape[0] != mat["n_rows"]:
-        raise ValueError(f"codes must have one entry per row of X ({mat['n_rows']})")
-    if codes.size and codes.dtype.kind not in "iu":
+    many = codes.ndim == 2
+    cols = codes if many else codes.reshape(-1, 1)
+    if codes.ndim not in (1, 2) or cols.shape[0] != mat["n_rows"]:
+        raise ValueError(f"codes must have one entry (or row) per row of X ({mat['n_rows']})")
+    if cols.size and cols.dtype.kind not in "iu":
         raise ValueError("codes must be integers")
-    if codes.size and codes.min() < -1:
+    if cols.size and cols.min() < -1:
         raise ValueError("codes must be >= -1")
-    k = int(codes.max()) + 1 if codes.size else 0
-    sizes = np.bincount(codes[codes >= 0], minlength=k).astype(np.int64)
-    lut = np.full(
-        k + 1, -1, np.int32
-    )  # compact the non-empty groups; lut[-1] keeps -1 at -1
-    nonempty = np.flatnonzero(sizes)
-    lut[nonempty] = np.arange(nonempty.size, dtype=np.int32)
-    ccodes = lut[codes] if codes.size else codes.astype(np.int32)
-    total = int(sizes.sum())
+    K = cols.shape[1]
+    if not many:
+        comparisons = [comparisons]
+    elif comparisons is None:
+        comparisons = [None] * K
+    elif len(comparisons) != K:
+        raise ValueError(f"comparisons must hold one list per grouping ({K})")
+    joint, jcodes = _joint(cols)
 
-    if comparisons is None:
-        comparisons = [(int(g), None) for g in nonempty]
-    comparisons = list(comparisons)
-    target = np.empty(len(comparisons), np.int32)
-    n1 = np.empty(len(comparisons), np.int64)
-    n2 = np.empty(len(comparisons), np.int64)
-    rest, jobs = [], {}
-    for i, (g, ref) in enumerate(comparisons):
-        g = int(g)
-        if not 0 <= g < k or sizes[g] == 0:
-            raise ValueError(f"comparison {i}: group {g} has no cells")
-        target[i] = lut[g]
-        n1[i] = sizes[g]
-        if ref is None or (isinstance(ref, str) and ref == "rest"):
-            rest.append(i)
-            n2[i] = total - sizes[g]
-        else:
-            members = tuple(r for r in _as_set(ref) if 0 <= r < k and sizes[r] > 0)
-            if g in members:
-                raise ValueError(f"comparison {i}: group {g} is also in its reference")
-            n2[i] = sizes[list(members)].sum() if members else 0
-            jobs.setdefault(tuple(int(lut[r]) for r in members), []).append(i)
-        if n2[i] == 0:
-            raise ValueError(f"comparison {i}: the reference has no cells")
+    # clusters (the joint groups of each non-empty group of each grouping), and per grouping its comparisons
+    cls, gr_ptr, target, rest, gr_rest, jobs, gr_job, n1, n2, spans = [], [0], [], [], [0], [], [0], [], [], []
+    for kk in range(K):
+        col, jk = cols[:, kk], joint[:, kk]
+        nk = int(col.max()) + 1 if col.size else 0
+        sizes = np.bincount(col[col >= 0], minlength=nk).astype(np.int64)
+        order = np.argsort(jk, kind="stable")
+        bounds = np.searchsorted(jk[order], np.arange(nk + 1))
+        gid = np.full(nk, -1, np.int64)
+        for g in np.flatnonzero(sizes):  # its joint groups as ranges of adjacent ones, [lo, hi) pairs
+            gid[g] = len(cls)
+            m = order[bounds[g] : bounds[g + 1]]
+            cut = np.flatnonzero(np.diff(m) != 1) + 1
+            cls.append(np.stack([m[np.r_[0, cut]], m[np.r_[cut - 1, m.size - 1]] + 1], axis=1).ravel())
+        gr_ptr.append(len(cls))
+        total = int(sizes.sum())
+        comps = comparisons[kk]
+        comps = [(int(g), None) for g in np.flatnonzero(sizes)] if comps is None else list(comps)
+        where = f"grouping {kk}, comparison" if many else "comparison"
+        spans.append((len(target), len(target) + len(comps), comps))
+        sets = {}
+        for i, (g, ref) in enumerate(comps):
+            g = int(g)
+            if not 0 <= g < nk or sizes[g] == 0:
+                raise ValueError(f"{where} {i}: group {g} has no cells")
+            ci = len(target)
+            target.append(gid[g])
+            n1.append(sizes[g])
+            if ref is None or (isinstance(ref, str) and ref == "rest"):
+                rest.append(ci)
+                n2.append(total - sizes[g])
+            else:
+                refs = [r for r in _as_set(ref) if 0 <= r < nk and sizes[r] > 0]
+                if g in refs:
+                    raise ValueError(f"{where} {i}: group {g} is also in its reference")
+                n2.append(int(sizes[refs].sum()) if refs else 0)
+                sets.setdefault(tuple(int(gid[r]) for r in refs), []).append(ci)
+            if n2[-1] == 0:
+                raise ValueError(f"{where} {i}: the reference has no cells")
+        jobs += sets.items()
+        gr_rest.append(len(rest))
+        gr_job.append(len(jobs))
 
-    ref_ptr, ref_idx, cmp_ptr, cmp_idx = [0], [], [0], []
-    for members, cmps in jobs.items():
-        ref_idx += members
-        ref_ptr.append(len(ref_idx))
-        cmp_idx += cmps
-        cmp_ptr.append(len(cmp_idx))
+    def flat(lists, per=1):
+        ptr = np.zeros(len(lists) + 1, np.int64)
+        ptr[1:] = np.cumsum([len(x) // per for x in lists])
+        return ptr, np.asarray([x for xs in lists for x in xs], np.int32)
+
+    cl_ptr, cl_run = flat(cls, 2)
+    ref_ptr, ref_idx = flat([r for r, _ in jobs])
+    cmp_ptr, cmp_idx = flat([c for _, c in jobs])
     arr = dict(
+        cl_ptr=cl_ptr,
+        cl_run=cl_run,
+        gr_ptr=np.asarray(gr_ptr, np.int64),
+        gr_rest_ptr=np.asarray(gr_rest, np.int64),
+        gr_job_ptr=np.asarray(gr_job, np.int64),
+        target=np.asarray(target, np.int32),
         rest=np.asarray(rest, np.int32),
-        job_ref_ptr=np.asarray(ref_ptr, np.int64),
-        job_ref=np.asarray(ref_idx, np.int32),
-        job_cmp_ptr=np.asarray(cmp_ptr, np.int64),
-        job_cmp=np.asarray(cmp_idx, np.int32),
+        job_ref_ptr=ref_ptr,
+        job_ref=ref_idx,
+        job_cmp_ptr=cmp_ptr,
+        job_cmp=cmp_idx,
     )
-    ng, C = mat["n_cols"], len(comparisons)
+    ng, C = mat["n_cols"], len(target)
     out = dict(
         z=np.zeros((ng, C)),
         nz1=np.zeros((ng, C), np.int32),
@@ -163,22 +208,16 @@ def wilcoxon(
         mean2=np.zeros((ng, C), np.float32),
     )
     if n_threads is None:
-        n_threads = (
-            len(os.sched_getaffinity(0))
-            if hasattr(os, "sched_getaffinity")
-            else os.cpu_count()
-        )
+        n_threads = _cpus()
     if block_entries is None:  # long runs per row and pass; the copy buffer stays at 32-256 MB
         block_entries = min(max(256 * mat["n_rows"], 1 << 24), 1 << 27)
-    ccodes = np.ascontiguousarray(ccodes, dtype=np.int32)
     args = dict(
         mat,
-        codes=_addr(ccodes),
-        n_groups=int(nonempty.size),
+        codes=_addr(jcodes),
+        n_groups=int(joint.shape[0]),
         n_comp=C,
-        target=_addr(target),
-        n_rest=len(rest),
-        n_jobs=len(jobs),
+        n_clusters=len(cls),
+        n_groupings=K,
         tie_correct=bool(tie_correct),
         levels_per_unit=float(levels_per_unit),
         n_threads=int(n_threads),
@@ -192,10 +231,13 @@ def wilcoxon(
     )
     args.update({name: _addr(a) for name, a in arr.items()})
     args.update({name: _addr(a) for name, a in out.items()})
-    if C and ng and total:
+    if C and ng and joint.shape[0]:
         run_engine(args)
     del keep
-    return Result(comparisons, n1, n2, levels_per_unit, **out)
+    n1, n2 = np.asarray(n1, np.int64), np.asarray(n2, np.int64)
+    res = [Result(comps, n1[a:b], n2[a:b], levels_per_unit, **{n: x[:, a:b] for n, x in out.items()})
+           for a, b, comps in spans]
+    return res if many else res[0]
 
 
 def _bh(p):
@@ -274,8 +316,9 @@ class Result:
         gene = np.empty((C, k), np.int32)
         n1 = np.ascontiguousarray(self.n1, np.int64)
         n2 = np.ascontiguousarray(self.n2, np.int64)
+        ld = self._z.strides[0] // self._z.itemsize if G else C  # a slice of a wider result: one row per gene
         args = dict(z=_addr(self._z), nz1=_addr(self._nz1), nz2=_addr(self._nz2), mean1=_addr(self._m1),
-                    mean2=_addr(self._m2), n1=_addr(n1), n2=_addr(n2), n_genes=G, n_comp=C, k=k,
+                    mean2=_addr(self._m2), n1=_addr(n1), n2=_addr(n2), n_genes=G, n_comp=C, k=k, ld=ld,
                     n_threads=int(n_threads or _cpus()), gene=_addr(gene), **{n: _addr(a) for n, a in cols.items()})
         if C and k:
             make_table(args)
