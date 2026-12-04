@@ -12,6 +12,8 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 - **A quiet node, A/B alternated.** The first round of timings (12-03, before 20:15) ran while other processes
   had the shared node at load 130-150 and are void. Compare two builds by alternating them in one command
   (`old new old new`), never against a number from an earlier hour.
+- **The dev partition's Zen 4 node (EPYC 8224P) is quiet**: three alternated rounds agree within 1 %, good for
+  A/B runs that fit 4 cores and 16 GB (`srun -p dev`).
 - **Noise.** On the shared plane node a 1-thread K562 copy phase moved between 5.6 and 6.9 s within minutes while
   other work ran; effects under about 10 % need a dedicated node (all cores of it requested).
 - **Same bytes.** Every kept change was checked against saved outputs (`cmp_ref.py` on Fat both clusterings,
@@ -73,6 +75,7 @@ copy is about 1.4 s, a 4x speed-up only.
 | Two kernels per gene: walk the entries, or one histogram per group and loops over levels (vectorize); chosen by estimated cost; `ECA_DEG_MODE` forces one (d80ec31) | Fat r1.0 both views, 1 thread: count 1.84 → 0.77 s; same bytes in every mode | kept | dense genes (Fat: 7,958 genes with ≥ 10k values hold 205 M of 242 M) do better per level than per entry; sparse genes the other way |
 | Weight of a level step against an entry step in the choice, `COUNT_WEIGHT`/8 | count (r1.0 / r2.0): 1/8 0.86/1.27 s, 2/8 0.77/1.11, 4/8 0.82/1.19, 8/8 1.13/1.81, 16/8 2.01/2.38 | kept 2/8 | a vectorized level step is about a quarter of a scalar entry step; tuned on Rome only |
 | Reference-set jobs: one walk over the target's entries adds U, nonzero count, level sum and its level histogram; tie term updated from that histogram with int64 differences when N < 2^21 (7198d3d) | K562 OVO 1 thread: count about 8.0 → 3.7 s (total 18.3 → 12.6 s together with the block-size change) | kept | was two walks plus 128-bit tie arithmetic per comparison; 2,057 comparisons against one control repeat this per gene |
+| Tie term added while walking: a level's t^3 - t grows by 3x(x + 1) when its pooled count goes from x to x + 1, so the second walk only clears the target's counts (no cubes per value); N < 2^21 | Zen 4 dev node, 1 thread, 3 rounds alternated: K562 OVO count 4.58 → 2.87 s (total 9.87 → 8.15 s); Fat locals count 0.45/0.64 → 0.45/0.63 s | kept | an integer identity, same bytes; Fat's locals mostly take the counting kernel, which this does not touch |
 
 ## Result table
 
