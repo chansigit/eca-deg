@@ -112,9 +112,14 @@ per-build macros.
   The difference is the tie correction itself, not the levels: genes with many zeros get much larger |z|, by
   different factors. So the library keeps `tie_correct=True` (statistically right, scipy's and illico's default),
   and a caller that must keep today's markers passes `tie_correct=False`.
-- **K562 OVO subset** (40 perturbations vs control, exact U and tie term by searchsorted, `acc_k562.py`): top 10
-  ≥ 9 of 10, top 50 ≥ 48 of 50, ρ ≥ 0.99998, max |Δz| 0.051, pct identical, max |ΔlogFC| 0.036; same with ties
-  corrected or not. The full 2,057-comparison run is pending.
+- **K562 OVO, all 2,057 perturbations vs control** (exact U and tie term by searchsorted into the control's sorted
+  columns, `bench/acc_k562.py`; the hardest case: small effects): top 10 identical in 1,923 (ties uncorrected) /
+  1,948 (corrected) comparisons, 9 of 10 in the rest; top 50 at least 48 / 47 of 50; Spearman ρ ≥ 0.99997;
+  max |Δz| 0.066 (median 0.035); padj < 0.05 genes in total 866,520 exact against 866,464 ours (uncorrected),
+  1,174,506 against 1,174,458 (corrected); the lowest set overlap (Jaccard 0.67) is a comparison with 3 exact
+  against 2 significant genes, all differences sit at the 0.05 line; pct identical; max |ΔlogFC| 0.038.
+  Two decimals are enough. The tie correction moves far more than the levels do here too: 35 % more significant
+  genes with it.
 
 ## Correctness on other CPUs
 
