@@ -172,6 +172,26 @@ r2.0: 2.6).
 | Walk the runs with a pointer (`for (; p != pe; ++p)`) instead of an index into the stream | same bytes; the Zen 4 walk loop is again main's 20 instructions with no stack access. Zen 4, 3 rounds alternated with main, count (total): Fat 0.521-0.526 against 0.513-0.523 s (1.376-1.381 against 1.369-1.378 s), K562 OVR 1.670-1.678 against 1.655-1.658 s (5.71-5.76 against 5.71-5.73 s), OVO 2.88-2.92 against 2.79-2.82 s (6.94-6.97 against 6.84-6.89 s). Rome OVO count: instructions 32.04-32.08 against 31.6 G, cycles 10.60-10.71 against 10.43-10.44 G | kept | a single grouping now costs +0.3 % (Fat, OVR) to +1.4 % (OVO) of a call, against −27 % for two groupings in one call |
 | Each comparison keeps its cluster's run bounds (one lookup less per target and gene) | same bytes. Zen 4, 3 rounds alternated: OVO count 2.98-3.00 s against 2.88-2.91 s for the row above; Fat and OVR unchanged | dropped | slower, not faster: at this size the remaining differences are the compiler's code layout (a semantically equal rewrite of one line in the cost estimate changed 816 instructions of the Zen 4 build), which moves OVO by 3-7 % either way |
 
+## Copy across L3 domains (threads)
+
+K562's copy scales badly with threads while Fat's does not. Zen 4 dev node, 3 rounds: Fat copy 0.655 → 0.344 →
+0.180 s at 1 / 2 / 4 threads, K562 OVR 3.18 → 2.25-2.43 → 1.21-1.27 s. An experiment build timed each thread's
+copy per block (from its own start to its end; the block waits for the slowest).
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Per-thread copy times, Zen 4 dev node, job CPUs 4-5 and 8-9 (two L3s; one NUMA domain), K562 OVR | 1 thread 0.221 s per block; 2 threads: thread 0 0.112-0.124, thread 1 0.135-0.151 s; 4 threads (bound close): thread 2 0.077-0.085, the others 0.058-0.066 s | diagnosis | not the data: chunks hold equal entries, and the slow thread is the one whose chunk follows an L3 boundary |
+| OpenMP places, same job, 2 threads | in one L3 ({4},{5} or {8},{9}): 0.115 / 0.120-0.124 s per block; across ({4},{8}, {8},{4}, {5},{9}, {9},{5}): the second chunk 0.140-0.165 against 0.113-0.119 s, copy 2.35-2.39 against 1.76 s | diagnosis | the second chunk is slow on whichever L3 it runs; with one NUMA domain memory placement is not it |
+| 4 threads in one L3 (another Zen 4 job, CPUs 19-21 and 23) | copy 0.93 s against 1.21-1.27 s spread over two L3s | — | same effect |
+| Rome plane node (4 cores per L3, two NUMA domains, CPUs 9-15 in NUMA 0) | 2 threads in one L3 ({12},{13}): copy 2.10 s; across ({12},{9}): 2.34 s, second chunk 0.140-0.154 against 0.137-0.139 s per block | diagnosis | the same effect, smaller: +5-10 % instead of +30-50 % |
+| Chunks handed out in reverse (thread 0, the master, copies the last chunk), Rome {12},{9} | the master, now copying chunk 1, is the slow one: 0.142-0.155 against 0.134-0.147 s | diagnosis | the slowness follows the chunk, not the thread or its CPU |
+| Each thread's write heads (`fill`, the per-gene positions bumped by every store) on cache lines of their own: base aligned to 64 bytes, each thread's array rounded to whole lines plus one spare line (before: `maxg` entries per thread from malloc's 16-byte alignment) | Rome, 3 rounds alternated: 6 threads over two L3s copy 0.84-0.89 → 0.79-0.83 s, the threads 0.051-0.054 s (before: chunk 3 0.056-0.060); 2 threads across 2.28-2.32 → 2.10-2.21 s; in one L3 2.14-2.20 → 2.06-2.14 s. Zen 4, 4 threads in one L3: 0.93 → 0.90 s | kept (rows below) | — |
+| Which part of it matters, Rome, 2 threads across, 3 rounds alternated | copy: before 2.34-2.42 s; aligned + spare line 2.14-2.26; aligned, no spare line 2.17-2.34; spare line, malloc's alignment 2.23-2.24 | — | the spare line does most of it. The mechanism is not identified: in 14 of K562's 15 blocks a thread's heads (572-643 genes) end lines before the next thread's begin (`maxg` 660 apart), so the old layout shared no line either; demand fills from another CCX's cache (Rome PMCx043, umask 0x10) are 0.6-1.3 M per run with or without; the stream's write heads of two chunks never share a line (every K562 gene has at least 14,586 values) |
+| In the engine (one allocation, a stride of whole lines plus one), Rome, 3 rounds alternated with 3fc284f | same bytes (Fat at 1, 3, 4 threads; tests). Copy: 2 threads across 2.27 → 2.05-2.14 s; 4 threads across 1.18-1.27 → 1.16-1.17 s; 4 in one L3 1.12 → 1.07-1.10 s; 6 over two L3s 0.85 → 0.81-0.86 s (no change) | kept | 64 bytes per thread; never slower beyond noise |
+
+Open: Zen 4's +30-50 % for the chunk after an L3 boundary is the larger loss, and the padding is not yet measured
+there across L3s (four dev allocations in a row landed in one L3).
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |

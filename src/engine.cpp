@@ -629,9 +629,13 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     Buf<u32> goff;
     Buf<int64_t> boff;
     Buf<u32> fill;
+    const int64_t FS = (maxg + 15) / 16 * 16 + 16;  // u32 per thread: whole lines and one spare
     if (!stream.alloc(maxent, false) || !goff.alloc(maxg * (G + 1), false) || !boff.alloc(maxg + 1, false) ||
-        !fill.alloc(static_cast<int64_t>(T) * maxg, false))
+        !fill.alloc(static_cast<int64_t>(T) * FS + 16, false))
         return E_MEMORY;
+    // each thread's write heads on cache lines of their own, a line apart: with adjacent heads a thread on
+    // another L3 slowed the copy of the chunk after it by 5-50 % (docs/experiments.md, copy scaling)
+    u32* const fb = reinterpret_cast<u32*>((reinterpret_cast<uintptr_t>(fill.p) + 63) & ~static_cast<uintptr_t>(63));
     Buf<int64_t> csize, uN;  // rows per cluster and per grouping
     Buf<int32_t> clo, chi;
     const int64_t C = t.n_comp, K = t.n_groupings;
@@ -668,7 +672,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
 #pragma omp parallel num_threads(T) reduction(| : err, suspect) reduction(max : maxl)
         {
             const int k = omp_get_thread_num();
-            u32* f = fill.p + static_cast<int64_t>(k) * maxg;
+            u32* f = fb + static_cast<int64_t>(k) * FS;
             const int32_t* cc = cnt.p + static_cast<int64_t>(k) * ng + j0;
             for (int64_t jj = 0; jj < bg; ++jj) f[jj] = static_cast<u32>(boff[jj] + cc[jj]);
             int64_t g = 0;
