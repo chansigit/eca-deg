@@ -1,0 +1,107 @@
+# Experiments
+
+Every optimization tried on the engine, kept or not, with the measurement and the reason. A change that did not
+work is recorded as carefully as one that did: it saves the next person the experiment, or tells them what would
+have to be different for it to work.
+
+Commit hashes are this repository's. Times are wall seconds of one call, from `ECA_DEG_PROFILE=1` (phases: pass 0
+= counting entries per gene, copy = levels into the gene-major stream, count = the per-gene kernel) unless stated.
+
+## How to measure
+
+- **A quiet node, A/B alternated.** The first round of timings (12-03, before 20:15) ran while other processes
+  had the shared node at load 130-150 and are void. Compare two builds by alternating them in one command
+  (`old new old new`), never against a number from an earlier hour.
+- **Same bytes.** Every kept change was checked against saved outputs (`cmp_ref.py` on Fat both clusterings,
+  `DataFrame.equals` for tables) and the test suite. All kept changes gave identical bytes.
+- **Experiment copies.** Try changes in a copy of `src/` (the scratch `exp/` folder, imported through
+  `ECA_DEG_SRC`), not in the checkout a running benchmark imports. Set an experiment's `#define` inside the
+  source: `CFLAGS=-DEXP=n` is not passed to the variant objects by `setup.py`, and one whole round of
+  experiments silently measured the same build three times.
+- **perf does not resolve source lines** of the variant objects here (84 % of samples at `engine.cpp:0`, also
+  with `ECA_DEG_DEBUG=-g`); phase timers and knock-out builds (below) were used instead.
+- **Slurm on Sherlock:** `--exclusive` is ignored in `normal`; ask for every core of the node with `-c`
+  (Rome: `-c 32`). The `dev` partition allows 4 CPUs and 16 GB per user, enough for tests on a Zen 4 node,
+  not for K562.
+
+## Data
+
+| Name | Cells | Genes | Stored values | Comparisons |
+|---|---|---|---|---|
+| Fat | 79,933 | 42,128 | 242 M | TS-clean Fat round 1: `msp_leiden_r1.0` 28 groups, `r2.0` 45 groups; each vs rest and vs its 3 PAGA neighbours (56 / 90) |
+| K562 | 310,385 | 8,563 | 1.12 G (42 % dense) | Replogle 2022 K562 essential (scPerturb copy), normalize_total 1e4 + log1p: 2,057 perturbations vs rest (OVR) or vs control (OVO) |
+
+## The method
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Prototype (`proto_count.py`): values to levels of 0.01, ranks by counting levels, all comparisons from one histogram per gene | Fat r1.0 vs rest, 1 core: 1.24 s with pct and means, against 33.9 s for sorting; top 50 of every group identical to exact, max \|Δz\| 0.019 (r1.0), 0.032 (r2.0) | basis of the engine | levels of one gene fit in an L1 histogram (Fat: at most 888 levels); counting replaces the sort and serves every comparison |
+| 2-byte fixed-point levels instead of fp16 | design choice, not timed | kept | same size, but uniform 0.01 steps: about 922 levels to 9.21 against about 19,000 fp16 values (a 74 KB histogram, L2 instead of L1) |
+
+## Copy phase (levels into the stream)
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Knock-outs, Fat r1.0 vs rest, 1 thread: (1) no level computation (store `x != 0`), (2) stores to a cache-resident slot instead of the scatter, (3) both | copy 1.22 s full; 1.07 / 0.90 / 0.63 s | diagnosis | of 1.22 s: levels about 0.15 s, scattered stores about 0.33 s, reading the rows about 0.63 s. The rows are read in group order (random starts), so the row reads dominate |
+| Split loop: find the block's end in the row, levels in a vector loop over a segment, then scatter | 2.13 s scalar; 1.62 s once the levels loop vectorized | dropped | the extra pass over each row segment costs more than vector levels save |
+| `-fno-trapping-math` | the levels loop vectorizes (it did not: "unsupported control flow"); no value changes | kept | lets GCC if-convert the comparisons; no traps are enabled anyway |
+| Fused loop + software prefetch of the row `PF` positions ahead, `PL` lines of indices and values | no prefetch 1.20 s; PF 8 PL 1: 1.22-1.24 s; PF 4/8/16/32 PL 4: 1.13/1.13/1.13/1.15 s; PF 8 PL 8: 1.09 s | kept, PF 8 PL 8 | the next rows' starts are random addresses. One line per row gains nothing (the hardware prefetcher finds the second line anyway); several lines do. The distance hardly matters between 4 and 16 rows |
+| Block size (genes per pass, `block_entries`), Fat, 1 thread | copy 4.25 s (2^20, 235 blocks), 1.81 (2^22), 1.20 (2^24), 1.13 (2^26), 2.13 (2^28, 1 block) | — | every block visits every row, so small blocks pay many row starts; one block writes to 42,128 places at once (TLB and cache misses on the stores) |
+| Block size, K562 | 1 thread: copy 8.72 s (2^24, 68 blocks), 6.83 (2^25), 5.80 (2^26), 5.64 (2^27), 5.55 (2^28); 8 threads: 1.78 (2^24), 1.66 (2^26), 0.98 (2^27) | — | K562 has 4x the rows and 1/5 the genes: row starts matter more, the store fan-out less |
+| Block size from the row count: 256 values per row, clamped to 2^24..2^27 (7198d3d) | Fat 12 blocks (copy ~1.08 s); K562 15 blocks: OVR 1 thread copy 8.72 → 5.9 s | kept | follows both sweeps; the stream buffer stays 32-256 MB |
+| Binary search for the block's end in the row, then levels of segments of 512 into a stack buffer, then the scatter (12-03 evening) | Fat copy 1.09 s against 1.08 s (alternated) | dropped | the search and the second pass cost what the vector levels save; the scatter and the row reads are the cost |
+| 2 MB pages for the stream (`madvise(MADV_HUGEPAGE)`, THP is `madvise` here) | Fat copy 1.05 against 1.08 s; K562 OVR copy 6.5-7.2 against 5.9 s | dropped | slightly helps the 42k-gene matrix, clearly hurts K562; the node's THP defrag is `always`, so faulting huge pages may compact memory. Not robust |
+| Matrix in anonymous memory (`np.load`) instead of a page-cache mapping (`mmap_mode="r"`), one run | copy 1.64 against 1.22 s | not understood | one measurement on a shared node; the benchmarks load matrices into memory as callers do |
+
+Remaining cost of the copy at 1 thread: about 5 ns per stored value (K562 5.9 s for 1.12 G). At 8 threads K562
+copy is about 1.4 s, a 4x speed-up only.
+
+## Pass 0 (entries per chunk and gene)
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Each row checked strictly increasing in one vector loop first, then only its first and last index against the range; the counting loop has no checks (9ede070) | K562 1 thread: 1.46 → 1.34 s (alternated twice) | kept | the per-value range and order branches leave the counting loop |
+
+## Count phase (the per-gene kernel)
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Two kernels per gene: walk the entries, or one histogram per group and loops over levels (vectorize); chosen by estimated cost; `ECA_DEG_MODE` forces one (d80ec31) | Fat r1.0 both views, 1 thread: count 1.84 → 0.77 s; same bytes in every mode | kept | dense genes (Fat: 7,958 genes with ≥ 10k values hold 205 M of 242 M) do better per level than per entry; sparse genes the other way |
+| Weight of a level step against an entry step in the choice, `COUNT_WEIGHT`/8 | count (r1.0 / r2.0): 1/8 0.86/1.27 s, 2/8 0.77/1.11, 4/8 0.82/1.19, 8/8 1.13/1.81, 16/8 2.01/2.38 | kept 2/8 | a vectorized level step is about a quarter of a scalar entry step; tuned on Rome only |
+| Reference-set jobs: one walk over the target's entries adds U, nonzero count, level sum and its level histogram; tie term updated from that histogram with int64 differences when N < 2^21 (7198d3d) | K562 OVO 1 thread: count about 8.0 → 3.7 s (total 18.3 → 12.6 s together with the block-size change) | kept | was two walks plus 128-bit tie arithmetic per comparison; 2,057 comparisons against one control repeat this per gene |
+
+## Result table
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Tiles of 8 comparisons copied to contiguous columns before sorting (z is gene-major) | K562 OVR, 2,057 comparisons, 1 thread: 1.49 → 1.43 s | kept (small) | the strided reads were not the main cost |
+| Microbenchmark per comparison (8,563 genes) | partial_sort top 50: 0.04 ms; full sort of \|z\| for BH: 0.51 ms; erfc + suffix minimum: 0.13 ms | diagnosis | the BH sort dominates |
+| \|z\| sorted by LSD radix on the double's bit pattern (non-negative: bit order = value order), 11-bit digits, digits equal for all values skipped | 6 passes: 0.15 ms; 3 passes (top 33 bits) + insertion finish: 0.08-0.10 ms; against 0.46 ms std::sort; same order | kept, 4 passes (bits 20-63) + insertion finish (4b4c4e3) | insertion finishes any input correctly; after 44 sorted bits it only moves values that agree to 2^-32 relative without being equal, so its work grows only with such near-ties, which z values do not have in numbers |
+| erfc skipped at z = 0 (p = 1) and inside tie blocks of \|z\| | part of 4b4c4e3 | kept | neither can lower the running BH minimum |
+| All of the above | table 1.43 → 0.52 s, identical | | |
+
+## Accuracy (against exact, unquantized ranks)
+
+- **Fat**, our engine with ties uncorrected vs eca-rsi's current engine (scanpy Wilcoxon, no tie correction):
+  top 10 identical, top 50 49-50 of 50, Spearman ρ 1.0, max |Δz| 0.033, padj < 0.05 sets Jaccard ≥ 0.9992,
+  pct identical, logFC median |Δ| 0.0008 (max 0.13).
+- **Fat, tie correction on** vs the current engine: top 10 median 2 of 10 shared, top 50 about 24 of 50,
+  |Δz| up to 173, padj < 0.05 Jaccard 0.43-0.65 (the corrected test calls about 1.7x as many genes).
+  The difference is the tie correction itself, not the levels: genes with many zeros get much larger |z|, by
+  different factors. So the library keeps `tie_correct=True` (statistically right, scipy's and illico's default),
+  and a caller that must keep today's markers passes `tie_correct=False`.
+- **K562 OVO subset** (40 perturbations vs control, exact U and tie term by searchsorted, `acc_k562.py`): top 10
+  ≥ 9 of 10, top 50 ≥ 48 of 50, ρ ≥ 0.99998, max |Δz| 0.051, pct identical, max |ΔlogFC| 0.036; same with ties
+  corrected or not. The full 2,057-comparison run is pending.
+
+## Correctness on other CPUs
+
+- Zen 4 (dev node, EPYC 8224P): dispatch picks `znver4`; the suite passes, including every runnable build giving
+  the same bytes.
+
+## Pitfalls met
+
+- setuptools did not relink after an engine change because the variant objects were not dependencies of the
+  extension; tests ran the old module. `depends=["src/engine.cpp", "src/eca_deg.hpp"]` fixed it.
+- libm's `erfc` and scipy's differ by about 1e-13 relative; table p-values are tested with `rtol=1e-12`.
+- scanpy 1.13 (`wilcoxon_illico`) needs Python ≥ 3.13; the comparison environment is a separate 3.13 image.

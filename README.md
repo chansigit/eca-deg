@@ -21,6 +21,8 @@ res.table(top_n=50, names=var_names)                             # long table, g
   `log2((expm1(mean1) + 1e-9) / (expm1(mean2) + 1e-9))` of the level means; `pct1`/`pct2` count nonzero cells.
 - Results do not depend on the number of threads or on the CPU.
 
+More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept or dropped, and why.
+
 ## Build
 
 The engine (`src/engine.cpp`) is compiled six times (baseline x86-64, AVX2, Zen 2, AVX-512, Skylake-SP, Zen 4);
