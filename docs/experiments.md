@@ -84,6 +84,24 @@ copy is about 1.4 s, a 4x speed-up only.
 | erfc skipped at z = 0 (p = 1) and inside tie blocks of \|z\| | part of 4b4c4e3 | kept | neither can lower the running BH minimum |
 | All of the above | table 1.43 → 0.52 s, identical | | |
 
+## Per-CPU tuning
+
+The copy's prefetch rows and lines and the counting weight are run-time settings (`ECA_DEG_PF`, `ECA_DEG_PL`,
+`ECA_DEG_CW`; 0 = the build's value `ED_PF`, `ED_PL`, `COUNT_WEIGHT`), so one build can be swept on every CPU
+(`bench/tune.py`, `bench/job_tune.sh`): PF 4/8/16 x PL 4/8/16, CW 1/2/3/4/6, block 2^25..2^28, on Fat (one MSP round)
+and K562 (OVR, OVO), at 1 thread and every core, 3 rounds in turns. Submitted 12-03 for Rome (znver2), Zen 4
+Siena (znver4) and Skylake 5118 (skx); results pending. Values that differ from Rome's go into `setup.py` as
+per-build macros.
+
+## Ideas weighed and not tried
+
+| Idea | Why not |
+|---|---|
+| Copy rows in storage order (sequential reads) instead of group order | the stream must be grouped per gene, so each value would go to its (gene, group) place: K562 has 570 genes x 2,058 groups = 1.2 M write heads per block instead of 570, each store to a cold line |
+| Two-level transpose (partition all values by gene block first, then scatter within a block) | the partition pass needs a second copy of every value with its gene and group: about 9 GB more for K562, against "memory as small as possible" |
+| Keep vs-rest reference statistics (pct2, mean2) implicit (total minus the group) | saves 8 of 24 output bytes per gene and comparison: 140 MB at K562's 2,057 comparisons, a few MB at an MSP round's 56-135; the mean would come from rounded floats instead of integer sums. Not worth an output-format change unless thousands of comparisons become a real use |
+| AVX-512 conflict detection / scatter for the histograms | slow on Skylake-SP and Zen 4 (plan); the histograms are not the bottleneck |
+
 ## Accuracy (against exact, unquantized ranks)
 
 - **Fat**, our engine with ties uncorrected vs eca-rsi's current engine (scanpy Wilcoxon, no tie correction):
