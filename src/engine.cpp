@@ -463,15 +463,26 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
     const int32_t* top = S.top.p;  // cluster q's histogram is hg[(q - q0) * Lp, + top[q]); the rest is not written
     for (int64_t q = q0; q < q0 + nk; ++q) {
         int32_t* hh = hg + (q - q0) * Lp;
+        int32_t* h2 = S.ha.p;  // EXP: a second histogram for every other entry (kept zero)
         std::memset(hh, 0, top[q] * sizeof(int32_t));
         int64_t sc = 0, ls = 0;  // the level sum here, not as l * hh[l] in the comparisons (a 64-bit product)
         runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
             sc += pe - p;
-            for (; p != pe; ++p) {
+            for (; p + 2 <= pe; p += 2) {
+                const u32 x = p[0], y = p[1];
+                hh[x]++;
+                h2[y]++;
+                ls += x + y;
+            }
+            if (p != pe) {
                 hh[*p]++;
                 ls += *p;
             }
         });
+        for (int64_t l = 0, n = top[q]; l < n; ++l) {
+            hh[l] += h2[l];
+            h2[l] = 0;
+        }
         hh[0] += static_cast<int32_t>(c.size[q] - sc);
         lq[q - q0] = ls;
     }
