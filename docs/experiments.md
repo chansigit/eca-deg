@@ -283,6 +283,46 @@ without erfc 11 us: libm is 320 of 740 us (43 %). In Python,
 `pd.DataFrame(dict)` copied every column: 1.0-1.3 s for K562's 17.6 M rows; `copy=False` 0.03-0.14 s. Gene names now
 come as a categorical (one string object per row cost more than the table).
 
+## GPU engine (src/gpu.cu)
+
+Goal (owner 2026-12-04): faster than rapids-singlecell's Wilcoxon on the same card. The GPU engine computes the
+same integers as the CPU engine (twice U, the tie sums, counts, level sums) and the same doubles from them
+(`-fmad=false`, `-ffp-contract=off`), so its output has the same bytes; `tests/test_gpu.py` and `gpu/gpucmp.py`
+compare every byte.
+
+| Step | Result | Kept? |
+|---|---|---|
+| Layout by a device radix sort of (gene, group) keys, 12 bytes a value | K562 (1.12 G values) out of memory on an 11 GB RTX 2080 Ti | no |
+| Layout by counting: the values of each group counted per gene, a column scan per gene, then every level to its place by atomic cursors; 6 bytes a value on the device (4 packed, 2 levels) | same bytes on K562 vs rest, K562 vs control and Fat (job 54774242, 2080 Ti) | yes |
+
+First timings (job 54774242, RTX 2080 Ti, EPYC 7502P host, 8 threads; CPU engine on the same 8 threads):
+
+| Case | CPU | GPU total | host pack | upload | layout | per-gene kernel | download |
+|---|---|---|---|---|---|---|---|
+| K562 vs rest | 1.17 s | 3.33-3.39 s | 1.77 s | 0.35 s | 0.59 s | 0.18 s | 0.14 s |
+| K562 vs control | 1.26 s | 2.95-3.25 s | 1.73 s | 0.35 s | 0.59 s | 0.14 s | 0.13 s |
+| Fat, two clusterings | 0.39 s | 0.97-1.04 s | 0.40 s | 0.08 s | 0.19 s | 0.26 s | 0.04-0.05 s |
+
+The tests themselves take a fraction of the time; the data's way to the device is the cost: a serial zero fill of
+the 4.5 GB packed array, two passes over the indices, no overlap of packing, upload and layout, and pageable
+result copies that fault the caller's fresh pages one by one.
+
+Second version (job 54777234, same node and threads): the host packs the rows chunk by chunk (16 M values) into
+two pinned buffers, each chunk goes up asynchronously and is counted while the host packs the next; the layout
+kernels take a tile of 8,192 values per block with global atomics (a group's counts stay in L2; a warp's values are
+one row's, so different genes) instead of one block per group with a shared histogram; results come down through
+the pinned buffers piece by piece, copied by the host threads.
+
+| Case | CPU | GPU total | pack (+ upload + count, overlapped) | layout | per-gene kernel | download |
+|---|---|---|---|---|---|---|
+| K562 vs rest | 1.19 s | 1.26 s (1.89 s once: pack 1.32 s, a shared node) | 0.63 s | 0.117 s | 0.18 s | 0.16 s |
+| K562 vs control | 1.18 s | 1.00-1.10 s | 0.59 s | 0.117 s | 0.14 s | 0.06-0.16 s |
+| Fat, two clusterings | 0.55 s | 0.51 s | 0.13 s | 0.016 s | 0.26 s | 0.02 s |
+
+Layout 0.59 s -> 0.12 s: tiles keep every SM busy (one block per group left most of them idle when a chunk held a
+few large groups) and global atomics into L2 beat zeroing and flushing a whole gene histogram per group. The upload
+now hides behind the packing, which is the cost left: 0.55 ns a value on 8 threads (4.4 ns per thread).
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |

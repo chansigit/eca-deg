@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,51 @@ template <class T>
 void upload(DBuf<T>& d, const T* h, i64 n, const char* what) {
     d.alloc(n, what);
     if (n > 0) ck(cudaMemcpy(d.p, h, n * sizeof(T), cudaMemcpyHostToDevice), what);
+}
+
+struct HBuf {  // pinned host memory
+    char* p = nullptr;
+    HBuf() = default;
+    HBuf(const HBuf&) = delete;
+    HBuf& operator=(const HBuf&) = delete;
+    ~HBuf() {
+        if (p) cudaFreeHost(p);
+    }
+    void alloc(size_t n, const char* what) {
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&p), n, cudaHostAllocDefault), what);
+        cap = n;
+    }
+    size_t cap = 0;
+};
+struct Events {  // two events, destroyed with the call
+    cudaEvent_t e[2];
+    Events() {
+        for (auto& x : e) ck(cudaEventCreateWithFlags(&x, cudaEventDisableTiming), "cudaEventCreate");
+    }
+    ~Events() {
+        for (auto& x : e) cudaEventDestroy(x);
+    }
+};
+// Device to host through the two pinned buffers, piece by piece; nthr threads copy each piece into the caller's array
+// (whose pages are touched for the first time there, in parallel) while the next piece comes down.
+template <class T>
+void download(T* dst, const T* src, i64 n, HBuf* hb, Events& ev, int nthr) {
+    const i64 per = static_cast<i64>(hb[0].cap / sizeof(T)), pieces = (n + per - 1) / per;
+    auto issue = [&](i64 k) {
+        const i64 a = k * per;
+        ck(cudaMemcpyAsync(hb[k & 1].p, src + a, std::min(per, n - a) * sizeof(T), cudaMemcpyDeviceToHost, 0),
+           "copy the results");
+        ck(cudaEventRecord(ev.e[k & 1], 0), "event");
+    };
+    for (i64 k = 0; k < std::min<i64>(pieces, 2); ++k) issue(k);
+    for (i64 k = 0; k < pieces; ++k) {
+        ck(cudaEventSynchronize(ev.e[k & 1]), "synchronize");
+        const i64 a = k * per, m = std::min(per, n - a);
+        const T* s = reinterpret_cast<const T*>(hb[k & 1].p);
+#pragma omp parallel for num_threads(nthr) schedule(static)
+        for (i64 i = 0; i < m; ++i) dst[a + i] = s[i];
+        if (k + 2 < pieces) issue(k + 2);
+    }
 }
 
 // As engine.cpp's level_of: round half up of x * lpu, a nonzero value at least level 1.
@@ -188,23 +234,29 @@ __device__ void block_sum2(i64 a, i64 b, Shared& sh) {
     __syncthreads();
 }
 
-// Per group, its values counted per gene (in shared memory when the genes fit) into cnt[g * ng + gene].
-__global__ void __launch_bounds__(NT) count_kernel(const u32* packed, const i64* gentry, int G, int ng, int* cnt,
-                                                   bool sh_ok) {
-    extern __shared__ int4 dyn[];
-    for (int g = blockIdx.x; g < G; g += gridDim.x) {
-        int* out = cnt + static_cast<i64>(g) * ng;
-        int* h = sh_ok ? reinterpret_cast<int*>(dyn) : out;  // global: cnt was zeroed
-        if (sh_ok) {
-            for (int i = threadIdx.x; i < ng; i += NT) h[i] = 0;
-            __syncthreads();
-        }
-        for (i64 i = gentry[g] + threadIdx.x; i < gentry[g + 1]; i += NT) atomicAdd(h + (packed[i] >> 16), 1);
-        if (sh_ok) {
-            __syncthreads();
-            for (int i = threadIdx.x; i < ng; i += NT) out[i] = h[i];
-            __syncthreads();
-        }
+constexpr int TILE = NT * 32;  // values per block of the layout kernels
+
+// The group of the i-th packed value: the last g with gentry[g] <= i (empty groups share their offset).
+__device__ __forceinline__ int group_of(const i64* gentry, int G, i64 i) {
+    int lo = 0, hi = G;
+    while (hi - lo > 1) {
+        const int m = (lo + hi) >> 1;
+        if (gentry[m] <= i) lo = m;
+        else hi = m;
+    }
+    return lo;
+}
+
+// The packed values [v0, v1), a tile per block: one more in cnt[g * ng + gene] each (global atomics: the counts of a
+// group and its genes stay in L2; a warp's values are one row's, so different genes).
+__global__ void __launch_bounds__(NT) count_kernel(const u32* packed, const i64* gentry, int G, i64 v0, i64 v1, int ng,
+                                                   int* cnt) {
+    const i64 a = v0 + static_cast<i64>(blockIdx.x) * TILE + threadIdx.x, b = min(v0 + static_cast<i64>(blockIdx.x + 1) * TILE, v1);
+    if (a >= b) return;
+    int g = group_of(gentry, G, a);
+    for (i64 i = a; i < b; i += NT) {
+        while (i >= gentry[g + 1]) ++g;
+        atomicAdd(cnt + static_cast<i64>(g) * ng + (packed[i] >> 16), 1);
     }
 }
 
@@ -222,28 +274,18 @@ __global__ void colscan_kernel(int* cnt, int G, int ng, i64* total) {
     total[j] = run;
 }
 
-// Per group, each level to its place: cur[g * ng + gene] (the group's start in the gene) is the cursor; it ends as
-// the group's end there.
-__global__ void __launch_bounds__(NT) scatter_kernel(const u32* packed, const i64* gentry, int G, int ng, int* cur,
-                                                     const i64* gstart, u16* lev, bool sh_ok) {
-    extern __shared__ int4 dyn[];
-    for (int g = blockIdx.x; g < G; g += gridDim.x) {
-        int* row = cur + static_cast<i64>(g) * ng;
-        int* c = sh_ok ? reinterpret_cast<int*>(dyn) : row;
-        if (sh_ok) {
-            for (int i = threadIdx.x; i < ng; i += NT) c[i] = row[i];
-            __syncthreads();
-        }
-        for (i64 i = gentry[g] + threadIdx.x; i < gentry[g + 1]; i += NT) {
-            const u32 p = packed[i];
-            const int gene = static_cast<int>(p >> 16);
-            lev[gstart[gene] + atomicAdd(c + gene, 1)] = static_cast<u16>(p & 0xFFFFu);
-        }
-        if (sh_ok) {
-            __syncthreads();
-            for (int i = threadIdx.x; i < ng; i += NT) row[i] = c[i];
-            __syncthreads();
-        }
+// Each level to its place, a tile per block: cur[g * ng + gene] (the group's start in the gene) is the cursor; it ends
+// as the group's end there.
+__global__ void __launch_bounds__(NT) scatter_kernel(const u32* packed, const i64* gentry, int G, i64 nnz, int ng,
+                                                     int* cur, const i64* gstart, u16* lev) {
+    const i64 a = static_cast<i64>(blockIdx.x) * TILE + threadIdx.x, b = min(static_cast<i64>(blockIdx.x + 1) * TILE, nnz);
+    if (a >= b) return;
+    int g = group_of(gentry, G, a);
+    for (i64 i = a; i < b; i += NT) {
+        while (i >= gentry[g + 1]) ++g;
+        const u32 p = packed[i];
+        const int gene = static_cast<int>(p >> 16);
+        lev[gstart[gene] + atomicAdd(cur + static_cast<i64>(g) * ng + gene, 1)] = static_cast<u16>(p & 0xFFFFu);
     }
 }
 
@@ -409,7 +451,52 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
     }
 }
 
+// The packing of included sparse rows [p0, p1) into out (row p at roff[p] - roff[p0]) without per-value checks: the
+// CPU copy's branch-free level (level_fast: the same value as level_of for valid input), a loop the compiler
+// vectorizes. Returns nonzero when a row is unsorted or has an index out of range, a value is negative or NaN, or a
+// level passes MAX_LEVEL: the exact checks then name the error (nothing of this chunk goes to the device).
+template <class V, class I>
+int pack_sparse(const V* data, const I* idx, const i64* ptr, const i64* perm, const i64* roff, i64 p0, i64 p1, i64 ng,
+                double lpu, u32* out, int nthr, int& maxl) {
+    constexpr double LIM = MAX_LEVEL + 2.0;
+    int bad = 0, ml = maxl;
+#pragma omp parallel for num_threads(nthr) schedule(dynamic, 64) reduction(| : bad) reduction(max : ml)
+    for (i64 p = p0; p < p1; ++p) {
+        const i64 a = ptr[perm[p]], n = ptr[perm[p] + 1] - a;
+        const V* x = data + a;
+        const I* ix = idx + a;
+        u32* o = out + (roff[p] - roff[p0]);
+        int neg = 0, m = 0, uns = 0;
+        for (i64 q = 0; q < n; ++q) {
+            const double xd = static_cast<double>(x[q]);
+            double v = xd * lpu + 0.5;
+            v = v < LIM ? v : LIM;  // NaN and +inf: LIM
+            const double lo = xd != 0.0 ? 1.0 : 0.0;
+            v = v > lo ? v : lo;
+            neg |= xd < 0.0;
+            const int l = static_cast<int>(v);
+            m = l > m ? l : m;
+            o[q] = static_cast<u32>(ix[q]) << 16 | static_cast<u32>(l);
+        }
+        for (i64 q = 1; q < n; ++q) uns |= ix[q] <= ix[q - 1];
+        bad |= neg | uns | (m > MAX_LEVEL) | (n > 0 && (ix[0] < 0 || static_cast<i64>(ix[n - 1]) >= ng));
+        ml = m > ml ? m : ml;
+    }
+    maxl = ml;
+    return bad;
+}
+
 double now() { return omp_get_wtime(); }
+
+// The caller's fresh result pages, touched by nthr threads while the device works (the copies then do not fault).
+void touch(void* p, i64 bytes, int nthr) {
+    char* c = static_cast<char*>(p);
+#pragma omp parallel for num_threads(nthr) schedule(static)
+    for (i64 i = 0; i < bytes; i += 4096) c[i] = 0;
+}
+
+std::mutex one_call;              // one call at a time: the pinned buffers are shared
+HBuf* const pinned = new HBuf[2];  // kept for the process (never freed: the runtime may be gone at exit)
 
 int run(const Matrix& M, const Tests& T, const Out& O) {
     const double t0 = now();
@@ -430,58 +517,36 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         for (i64 r = 0; r < R; ++r)
             if (T.codes[r] >= 0) perm[pos[T.codes[r]]++] = r;
     }
-    // stored values per row (dense: the nonzero ones), checks as on the CPU
-    std::vector<i64> roff(N + 1, 0);
-    int err = 0;
     const float* f32 = static_cast<const float*>(M.data);
     const double* f64 = static_cast<const double*>(M.data);
     const int32_t* i32 = static_cast<const int32_t*>(M.indices);
     const int64_t* ix64 = static_cast<const int64_t*>(M.indices);
     auto val_at = [&](i64 q) { return M.f64 ? f64[q] : static_cast<double>(f32[q]); };
     auto idx_at = [&](i64 q) { return M.idx64 ? ix64[q] : static_cast<i64>(i32[q]); };
-#pragma omp parallel for num_threads(nthr) schedule(dynamic, 1024) reduction(| : err)
-    for (i64 p = 0; p < N; ++p) {
-        const i64 r = perm[p];
-        if (M.dense) {
+    // a sparse row's checks as on the CPU: unsorted first, then the ends' range
+    auto row_bad = [&](i64 r) {
+        const i64 a = M.indptr[r], n = M.indptr[r + 1] - a;
+        int bad = 0;
+        for (i64 q = 1; q < n; ++q) bad |= idx_at(a + q) <= idx_at(a + q - 1);
+        if (bad) return static_cast<int>(E_UNSORTED);
+        if (n > 0 && (idx_at(a) < 0 || idx_at(a + n - 1) >= ng)) return static_cast<int>(E_INDEX);
+        return 0;
+    };
+    // stored values per row (dense: the nonzero ones)
+    std::vector<i64> roff(N + 1, 0);
+    if (M.dense) {
+#pragma omp parallel for num_threads(nthr) schedule(dynamic, 256)
+        for (i64 p = 0; p < N; ++p) {
+            const i64 r = perm[p];
             i64 c = 0;
             for (i64 j = 0; j < ng; ++j) c += val_at(r * M.ld + j) != 0;
             roff[p + 1] = c;
-        } else {
-            const i64 a = M.indptr[r], b = M.indptr[r + 1];
-            for (i64 q = a + 1; q < b; ++q)
-                if (idx_at(q) <= idx_at(q - 1)) err |= E_UNSORTED;
-            if (b > a && (idx_at(a) < 0 || idx_at(b - 1) >= ng)) err |= E_INDEX;
-            roff[p + 1] = b - a;
         }
+    } else {
+        for (i64 p = 0; p < N; ++p) roff[p + 1] = M.indptr[perm[p] + 1] - M.indptr[perm[p]];
     }
-    if (err & E_UNSORTED) return E_UNSORTED;
-    if (err) return err;
     for (i64 p = 0; p < N; ++p) roff[p + 1] += roff[p];
     const i64 nnz = roff[N];
-    std::vector<u32> packed(nnz > 0 ? nnz : 1);
-    int maxl = 0;
-    const double lpu = T.levels_per_unit;
-#pragma omp parallel for num_threads(nthr) schedule(dynamic, 1024) reduction(| : err) reduction(max : maxl)
-    for (i64 p = 0; p < N; ++p) {
-        const i64 r = perm[p];
-        u32* out = packed.data() + roff[p];
-        if (M.dense) {
-            for (i64 j = 0; j < ng; ++j) {
-                const double x = val_at(r * M.ld + j);
-                if (x == 0) continue;
-                const u32 l = level_of(x, lpu, err);
-                maxl = std::max(maxl, static_cast<int>(l));
-                *out++ = static_cast<u32>(j) << 16 | l;
-            }
-        } else {
-            for (i64 q = M.indptr[r]; q < M.indptr[r + 1]; ++q) {
-                const u32 l = level_of(val_at(q), lpu, err);
-                maxl = std::max(maxl, static_cast<int>(l));
-                *out++ = static_cast<u32>(idx_at(q)) << 16 | l;
-            }
-        }
-    }
-    if (err) return err;
     std::vector<i64> gentry(G + 1);
     for (int g = 0; g <= G; ++g) gentry[g] = roff[gsize[g]];
     // rows per cluster and per grouping
@@ -492,34 +557,92 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
                 for (int g = T.cl_run[2 * m]; g < T.cl_run[2 * m + 1]; ++g) csize[q] += gsize[g + 1] - gsize[g];
             uN[k] += csize[q];
         }
-    const double t1 = now();
+    double tp[8] = {now()};  // profile marks
+    int np = 1;
+    auto mark = [&]() {
+        if (T.profile) ck(cudaDeviceSynchronize(), "synchronize");
+        tp[np++] = now();
+    };
 
-    // 2. device: each gene's levels, group by group
-    cudaEvent_t ev[6];
-    for (auto& x : ev) ck(cudaEventCreate(&x), "cudaEventCreate");
-    ck(cudaEventRecord(ev[0]), "event");
-    DBuf<u32> dpacked;
-    DBuf<u16> dlev;
-    DBuf<i64> dgentry, dtotal, dgstart;
-    DBuf<int> dcnt;
-    upload(dpacked, packed.data(), nnz, "copy the values to the device");
-    upload(dgentry, gentry.data(), G + 1, "copy the group offsets");
-    ck(cudaEventRecord(ev[1]), "event");
+    // 2. device: the packed values, chunk by chunk (packed by the host threads into one pinned buffer while the other
+    // goes up and is counted), then each gene's levels, group by group
     int dev = 0, sms = 0, smem_optin = 0;
     ck(cudaGetDevice(&dev), "cudaGetDevice");
     ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "attribute");
     ck(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev), "attribute");
+    DBuf<u32> dpacked;
+    DBuf<u16> dlev;
+    DBuf<i64> dgentry, dtotal, dgstart;
+    DBuf<int> dcnt;
+    dpacked.alloc(nnz, "device memory for the values");
+    upload(dgentry, gentry.data(), G + 1, "copy the group offsets");
     dcnt.alloc(static_cast<i64>(G) * ng, "device memory for the counts per group and gene");
     ck(cudaMemset(dcnt.p, 0, static_cast<size_t>(G) * ng * sizeof(int)), "memset");
-    const size_t hs = static_cast<size_t>(ng) * sizeof(int);
-    const bool sh_ok = hs <= static_cast<size_t>(smem_optin);
-    if (sh_ok) {
-        ck(cudaFuncSetAttribute(count_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(hs)), "attr");
-        ck(cudaFuncSetAttribute(scatter_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(hs)), "attr");
+    const i64 CH = i64(1) << 24;  // values per chunk (64 MB): a row has at most 65,536
+    std::lock_guard<std::mutex> lock(one_call);
+    HBuf* hb = pinned;
+    Events fr;  // fr.e[b]: buffer b's upload done
+    for (int b = 0; b < 2; ++b)
+        if (!hb[b].p) hb[b].alloc(static_cast<size_t>(CH) * sizeof(u32), "pinned host memory");
+    mark();
+    int err = 0, maxl = 0;
+    const double lpu = T.levels_per_unit;
+    double pack_s = 0;
+    for (i64 p0 = 0, c = 0; p0 < N; ++c) {
+        const i64 p1 = std::upper_bound(roff.begin() + p0 + 1, roff.end(), roff[p0] + CH) - roff.begin() - 1;
+        const int b = static_cast<int>(c & 1);
+        if (c >= 2) ck(cudaEventSynchronize(fr.e[b]), "synchronize");
+        const double tq = now();
+        u32* buf = reinterpret_cast<u32*>(hb[b].p);
+        if (M.dense) {
+#pragma omp parallel for num_threads(nthr) schedule(dynamic, 64) reduction(| : err) reduction(max : maxl)
+            for (i64 p = p0; p < p1; ++p) {
+                const i64 r = perm[p];
+                u32* out = buf + (roff[p] - roff[p0]);
+                for (i64 j = 0; j < ng; ++j) {
+                    const double x = val_at(r * M.ld + j);
+                    if (x == 0) continue;
+                    const u32 l = level_of(x, lpu, err);
+                    maxl = std::max(maxl, static_cast<int>(l));
+                    *out++ = static_cast<u32>(j) << 16 | l;
+                }
+            }
+        } else {
+            const i64* pp = perm.data();
+            const i64* ro = roff.data();
+            err = M.f64 ? (M.idx64 ? pack_sparse(f64, ix64, M.indptr, pp, ro, p0, p1, ng, lpu, buf, nthr, maxl)
+                                   : pack_sparse(f64, i32, M.indptr, pp, ro, p0, p1, ng, lpu, buf, nthr, maxl))
+                        : (M.idx64 ? pack_sparse(f32, ix64, M.indptr, pp, ro, p0, p1, ng, lpu, buf, nthr, maxl)
+                                   : pack_sparse(f32, i32, M.indptr, pp, ro, p0, p1, ng, lpu, buf, nthr, maxl));
+        }
+        pack_s += now() - tq;
+        if (err) break;
+        const i64 v0 = roff[p0], v1 = roff[p1];
+        if (v1 > v0) {
+            ck(cudaMemcpyAsync(dpacked.p + v0, hb[b].p, (v1 - v0) * sizeof(u32), cudaMemcpyHostToDevice, 0), "upload");
+            ck(cudaEventRecord(fr.e[b], 0), "event");
+            count_kernel<<<static_cast<int>((v1 - v0 + TILE - 1) / TILE), NT>>>(dpacked.p, dgentry.p, G, v0, v1,
+                                                                                static_cast<int>(ng), dcnt.p);
+            ck(cudaGetLastError(), "count");
+        }
+        p0 = p1;
     }
-    const int gblocks = std::max(1, std::min(G, sms * 8));
-    if (nnz > 0) count_kernel<<<gblocks, NT, sh_ok ? hs : 0>>>(dpacked.p, dgentry.p, G, static_cast<int>(ng), dcnt.p, sh_ok);
-    ck(cudaGetLastError(), "count");
+    if (err) {  // the CPU's error: every row's structure first, then every value's level
+        ck(cudaDeviceSynchronize(), "synchronize");
+        int e = 0;
+        if (!M.dense)
+            for (i64 p = 0; p < N; ++p) e |= row_bad(perm[p]);
+        if (e) return e;
+        for (i64 p = 0; p < N; ++p) {
+            const i64 r = perm[p];
+            if (M.dense)
+                for (i64 j = 0; j < ng; ++j) level_of(val_at(r * M.ld + j), lpu, e);
+            else
+                for (i64 q = M.indptr[r]; q < M.indptr[r + 1]; ++q) level_of(val_at(q), lpu, e);
+        }
+        return e ? e : E_RANGE;  // E_RANGE: v + 0.5 rounded up to 2^16 at the very edge (as on the CPU)
+    }
+    mark();
     dtotal.alloc(ng + 1, "gene totals");
     ck(cudaMemset(dtotal.p, 0, (ng + 1) * sizeof(i64)), "memset");
     if (ng > 0) colscan_kernel<<<static_cast<int>((ng + 255) / 256), 256>>>(dcnt.p, G, static_cast<int>(ng), dtotal.p);
@@ -534,12 +657,12 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     }
     dlev.alloc(nnz, "device memory for the levels");
     if (nnz > 0)
-        scatter_kernel<<<gblocks, NT, sh_ok ? hs : 0>>>(dpacked.p, dgentry.p, G, static_cast<int>(ng), dcnt.p, dgstart.p,
-                                                         dlev.p, sh_ok);
+        scatter_kernel<<<static_cast<int>((nnz + TILE - 1) / TILE), NT>>>(dpacked.p, dgentry.p, G, nnz,
+                                                                          static_cast<int>(ng), dcnt.p, dgstart.p, dlev.p);
     ck(cudaGetLastError(), "scatter");
     dpacked.release();
     dtotal.release();
-    ck(cudaEventRecord(ev[2]), "event");
+    mark();
 
     // 3. per gene
     DBuf<int> dcl_run, dtarget, drest, djob_ref, djob_cmp, dscratch, dnext, dnz1, dnz2;
@@ -618,28 +741,29 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         d.scratch = dscratch.p;
     }
     blocks = static_cast<int>(std::min<i64>(blocks, std::max<i64>(ng, 1)));
-    ck(cudaEventRecord(ev[3]), "event");
+    mark();
     if (ng > 0 && C > 0) genes_kernel<<<blocks, NT, d.use_shared ? smem : 0>>>(d, dnext.p);
     ck(cudaGetLastError(), "genes");
-    ck(cudaEventRecord(ev[4]), "event");
-    ck(cudaMemcpy(O.z, dz.p, no * sizeof(double), cudaMemcpyDeviceToHost), "copy the results");
-    ck(cudaMemcpy(O.nz1, dnz1.p, no * sizeof(int), cudaMemcpyDeviceToHost), "copy the results");
-    ck(cudaMemcpy(O.nz2, dnz2.p, no * sizeof(int), cudaMemcpyDeviceToHost), "copy the results");
-    ck(cudaMemcpy(O.mean1, dm1.p, no * sizeof(float), cudaMemcpyDeviceToHost), "copy the results");
-    ck(cudaMemcpy(O.mean2, dm2.p, no * sizeof(float), cudaMemcpyDeviceToHost), "copy the results");
-    ck(cudaEventRecord(ev[5]), "event");
-    ck(cudaEventSynchronize(ev[5]), "synchronize");
-    if (T.profile) {
-        float ms[5];
-        for (int i = 0; i < 5; ++i) ck(cudaEventElapsedTime(ms + i, ev[i], ev[i + 1]), "event");
+    touch(O.z, no * static_cast<i64>(sizeof(double)), nthr);
+    touch(O.nz1, no * static_cast<i64>(sizeof(int)), nthr);
+    touch(O.nz2, no * static_cast<i64>(sizeof(int)), nthr);
+    touch(O.mean1, no * static_cast<i64>(sizeof(float)), nthr);
+    touch(O.mean2, no * static_cast<i64>(sizeof(float)), nthr);
+    mark();
+    download(O.z, dz.p, no, hb, fr, nthr);
+    download(O.nz1, dnz1.p, no, hb, fr, nthr);
+    download(O.nz2, dnz2.p, no, hb, fr, nthr);
+    download(O.mean1, dm1.p, no, hb, fr, nthr);
+    download(O.mean2, dm2.p, no, hb, fr, nthr);
+    mark();
+    if (T.profile)
         std::fprintf(stderr,
                      "eca_deg gpu: %d threads, %lld rows, %lld genes, %lld values, L %d, %s scratch, %d blocks: "
-                     "total %.3fs, host %.3fs, upload %.3fs, layout %.3fs, setup %.3fs, genes %.3fs, download %.3fs\n",
+                     "total %.3fs, prep %.3fs, alloc %.3fs, pack+upload+count %.3fs (pack %.3fs), layout %.3fs, "
+                     "setup %.3fs, genes %.3fs, download %.3fs\n",
                      nthr, static_cast<long long>(N), static_cast<long long>(ng), static_cast<long long>(nnz),
-                     d.Lmax, d.use_shared ? "shared" : "global", blocks, now() - t0, t1 - t0, ms[0] / 1e3,
-                     ms[1] / 1e3, ms[2] / 1e3, ms[3] / 1e3, ms[4] / 1e3);
-    }
-    for (auto& x : ev) cudaEventDestroy(x);
+                     d.Lmax, d.use_shared ? "shared" : "global", blocks, tp[np - 1] - t0, tp[0] - t0, tp[1] - tp[0],
+                     tp[2] - tp[1], pack_s, tp[3] - tp[2], tp[4] - tp[3], tp[5] - tp[4], tp[6] - tp[5]);
     return 0;
 }
 

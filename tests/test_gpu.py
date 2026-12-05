@@ -98,3 +98,12 @@ def test_errors_as_on_the_cpu():
     X.has_sorted_indices = False
     with pytest.raises(ValueError, match="sorted"):
         eca_deg.wilcoxon(X, codes, device="gpu")
+    for bad, match in ((-1.0, "non-negative"), (np.nan, "non-negative"), (700.0, "too large")):
+        X = sp.csr_matrix(np.array([[1, 2], [3, 0], [0, 4], [5, 6]], np.float32))
+        X.data[3] = bad  # sparse rows take the unchecked packing; the exact checks name the error
+        with pytest.raises(ValueError, match=match):
+            eca_deg.wilcoxon(X, codes, device="gpu")
+    X = sp.csr_matrix(np.array([[1, 2], [3, 0], [0, 4], [5, 6]], np.float32))
+    X.indices[-1] = 5
+    with pytest.raises(ValueError, match="out of range"):
+        eca_deg.wilcoxon(X, codes, device="gpu")
