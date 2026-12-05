@@ -256,6 +256,25 @@ engine takes about 0.3 s, so a serial 0.1 s would be a quarter of the call.
 | Where `wilcoxon()` spends it (cProfile, K562 OVR) | a Python loop over the 2,058 groups (each group's joint groups as ranges: `argsort` slices, `np.diff`, `np.r_`, `np.stack`), about 0.1 s; `np.unique` over the rows for the joint groups, 0.05 s | diagnosis | per-group numpy calls cost microseconds each |
 | The ranges of every group at once (a range starts where the group changes or the joint index jumps; runs per group by `bincount`); one grouping's joint groups by a `bincount`-style renumbering instead of `np.unique` | `wilcoxon()` without the engine (`wraptime.py`: run_engine replaced by a no-op), session node, 2 x 5 runs alternated: K562 OVR 0.143-0.202 → 0.009-0.015 s, OVO 0.150-0.235 → 0.021 s; Fat both clusterings unchanged (0.020-0.022 s; two groupings keep `np.unique`). Same bytes: K562 OVR and OVO, Fat both and one clustering at 16 threads; tests | kept | — |
 
+## Result table (src/table.cpp, Result.table)
+
+K562 vs the rest (2,058 comparisons x 8,563 genes), standalone harness on dumped results (one thread, first 200
+comparisons, best of 5, Milan dev node; every variant hashed: all give the 0.1.0 table's bytes).
+
+| Step | Top 50, per comparison | Full table, per comparison | Kept? |
+|---|---|---|---|
+| 0.1.0: indirect `std::sort` by z (full) / `partial_sort` (top k), radix sort of \|z\| values, erfc at every tie block's end for BH, then per output gene a binary search for its block and erfc again | 207 us | 1,636 us | baseline |
+| (key, gene) radix sorts: \|z\| order carries the genes (each gene's block and p come from its position, no search, no second erfc); full table: z order by the same radix sort (-0 as +0, stable: ties keep gene order) | 188 us | 778 us | yes |
+| Top k: only the head of the \|z\| order whose p can still lower an output's q (a term p * m / rank is at least p, so blocks with p above every output's own term change nothing; mean head 2,653 of 8,563 genes) | (in the row above) | | yes |
+| Block ends precomputed in the BH pass instead of walked per gene (quadratic in a tie block: thousands of genes at z = 0) | 190 us | 770 us | yes (worst case) |
+| Radix on bits 31..63 in 3 passes instead of 20..63 in 4 (insertion sort settles the rest) | 166 us | 733 us | yes |
+| Radix in 4 passes of 8 bits | 167 us | 742 us | no |
+
+Where the full table's time goes now (one comparison): log fold changes 410 us (two expm1 and a log2 per gene,
+libm), z order 154 us, \|z\| order 100 us, BH 67 us, gathering the comparison's column 38 us. In Python,
+`pd.DataFrame(dict)` copied every column: 1.0-1.3 s for K562's 17.6 M rows; `copy=False` 0.03-0.14 s. Gene names now
+come as a categorical (one string object per row cost more than the table).
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |

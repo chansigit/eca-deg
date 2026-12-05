@@ -322,7 +322,8 @@ class Result:
 
     def table(self, top_n=50, full=False, names=None, n_threads=None):
         """Long table: per comparison its genes by z, highest first (ties by gene index); top_n rows, or all.
-        pval_adj is Benjamini-Hochberg over all genes of the comparison."""
+        pval_adj is Benjamini-Hochberg over all genes of the comparison. With names, the gene column is categorical
+        (its categories the names; plain strings when names repeat)."""
         import pandas as pd
 
         G, C = self._z.shape
@@ -338,14 +339,18 @@ class Result:
         if C and k:
             make_table(args)
         genes = gene.ravel()
+        if names is not None:  # categories, not one string object per row (unless the names repeat)
+            names = pd.Index(names)
+            genes = pd.Categorical.from_codes(genes, names) if names.is_unique else names.to_numpy()[genes]
+        # copy=False: the frame takes the arrays as they are (a copy of every column cost ~1 s at 17.6 M rows)
         return pd.DataFrame({
-            "comparison": np.repeat(np.arange(C), k),
-            "rank": np.tile(np.arange(k), C),
-            "gene": np.asarray(names)[genes] if names is not None else genes,
+            "comparison": np.repeat(np.arange(C, dtype=np.int32), k),
+            "rank": np.tile(np.arange(k, dtype=np.int32), C),
+            "gene": genes,
             "z": cols["oz"].ravel(),
             "pval": cols["p"].ravel(),
             "pval_adj": cols["padj"].ravel(),
             "logfc": cols["logfc"].ravel(),
             "pct1": cols["pct1"].ravel(),
             "pct2": cols["pct2"].ravel(),
-        })
+        }, copy=False)
