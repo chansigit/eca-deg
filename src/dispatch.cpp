@@ -1,5 +1,6 @@
-// Picks the engine built for this CPU: Zen 4/5, Skylake-SP and Zen 2 have their own builds, other CPUs the generic
-// AVX-512 or AVX2 build, or the baseline x86-64 one. ECA_DEG_ARCH=<name> forces one (tests, benchmarks).
+// Picks the engine built for this CPU: Zen 4/5 and Zen 2 have their own builds, other CPUs the generic AVX-512 or AVX2
+// build, or the baseline x86-64 one; Skylake-SP the AVX2 build (its 512-bit vectors lower the clock: the copy phase
+// was 17-20 % slower with them, docs/experiments.md). ECA_DEG_ARCH=<name> forces one (tests, benchmarks).
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -17,7 +18,6 @@ ED_DECLARE(k_sse2)
 ED_DECLARE(k_avx2)
 ED_DECLARE(k_znver2)
 ED_DECLARE(k_avx512)
-ED_DECLARE(k_skx)
 ED_DECLARE(k_znver4)
 
 namespace {
@@ -25,8 +25,8 @@ struct Variant {
     const char* name;
     RunFn fn;
 };
-const Variant VARIANTS[] = {{"sse2", k_sse2::run},     {"avx2", k_avx2::run}, {"znver2", k_znver2::run},
-                            {"avx512", k_avx512::run}, {"skx", k_skx::run},   {"znver4", k_znver4::run}};
+const Variant VARIANTS[] = {{"sse2", k_sse2::run},     {"avx2", k_avx2::run},    {"znver2", k_znver2::run},
+                            {"avx512", k_avx512::run}, {"znver4", k_znver4::run}};
 
 const Variant* runnable(const char* name) {
     __builtin_cpu_init();
@@ -34,7 +34,7 @@ const Variant* runnable(const char* name) {
         if (std::strcmp(v.name, name) != 0) continue;
         bool ok = true;
         if (!std::strcmp(name, "avx2") || !std::strcmp(name, "znver2")) ok = __builtin_cpu_supports("x86-64-v3");
-        if (!std::strcmp(name, "avx512") || !std::strcmp(name, "skx")) ok = __builtin_cpu_supports("x86-64-v4");
+        if (!std::strcmp(name, "avx512")) ok = __builtin_cpu_supports("x86-64-v4");
         if (!std::strcmp(name, "znver4"))
             ok = __builtin_cpu_supports("x86-64-v4") && __builtin_cpu_supports("avx512bf16");
         return ok ? &v : nullptr;
@@ -51,7 +51,7 @@ const Variant* choose() {
     __builtin_cpu_init();
     const char* name = "sse2";
     if (__builtin_cpu_is("znver4") || __builtin_cpu_is("znver5")) name = "znver4";
-    else if (__builtin_cpu_is("skylake-avx512")) name = "skx";
+    else if (__builtin_cpu_is("skylake-avx512")) name = "avx2";
     else if (__builtin_cpu_supports("x86-64-v4")) name = "avx512";
     else if (__builtin_cpu_is("znver2")) name = "znver2";
     else if (__builtin_cpu_supports("x86-64-v3")) name = "avx2";

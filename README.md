@@ -28,8 +28,8 @@ More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept
 
 ## Build
 
-The engine (`src/engine.cpp`) is compiled six times (baseline x86-64, AVX2, Zen 2, AVX-512, Skylake-SP, Zen 4);
-`src/dispatch.cpp` picks one at import for the CPU it runs on, `ECA_DEG_ARCH=<name>` forces one. All builds use
+The engine (`src/engine.cpp`) is compiled five times (baseline x86-64, AVX2, Zen 2, AVX-512, Zen 4);
+`src/dispatch.cpp` picks one at import for the CPU it runs on (Skylake-SP gets the AVX2 build), `ECA_DEG_ARCH=<name>` forces one. All builds use
 `-ffp-contract=off` and no fast-math, and give the same bytes.
 
 ```bash

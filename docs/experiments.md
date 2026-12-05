@@ -144,6 +144,17 @@ faster on K562 but 5 % slower on Fat at 24 threads. The same settings lose as on
 large blocks lose more (2^28: +70-90 % on Fat; 1 MB L2). Defaults kept. Per core the scaling is like Rome's
 (about 60 % of linear).
 
+**Which build on which CPU (12-04 night, `archab.sh` / `archab2.sh` in the run directory: one process per run, 1
+thread, builds alternated).** The whole-node job on Skylake (54755753, with `ARCHES=avx2`) had the AVX2 build ahead
+of the Skylake one (K562 OVR 1 thread 9.4-9.7 against 12.9-13.8 s, 24 threads 0.86 against 1.02 s); checked:
+
+| CPU, data | Builds | 1 thread total (copy, count), s | Verdict | Why |
+|---|---|---|---|---|
+| Skylake-SP (Gold 5118, session node, loaded), K562 OVR, 3 rounds | skx / avx2 | 10.5-11.1 (6.4-6.8, 2.8-3.0) / 9.4-9.8 (5.6-5.7, 2.5-2.9) | — | the copy |
+| same, 3 more rounds, with skx whose copy uses 4 doubles (`-DED_VW256`, `vw4/`) | skx / avx2 / skx 256-bit copy | 11.3-11.6 (6.9-7.1, 3.0-3.2) / 10.0-10.1 (5.9, 2.8-3.0) / 10.2-10.6 (5.9-6.1, 3.0-3.2) | skx build dropped, Skylake-SP gets the avx2 build | the 512-bit levels in the copy (8 doubles a step) cost 17-20 %: on this CPU 512-bit instructions lower the core clock (AVX-512 licence) for the whole loop, and the copy waits on memory anyway. With 256-bit vectors skx only equals avx2 (its count is about 5 % slower: `-march=skylake-avx512` uses AVX-512 elsewhere too), so a build of its own buys nothing |
+| same, Fat both clusterings, 6 rounds | skx / avx2 / skx 256-bit copy | 3.1-3.4 / 3.0-3.4 / 3.2-3.3 | — | inside the noise of the loaded node |
+| Zen 4 (EPYC 8224P, dev node), 2 rounds | znver4 / avx2 / avx512 | K562 OVR 5.90-5.91 (count 1.80) / 6.20 (2.06) / 5.89 (1.78); Fat 1.80 / 1.81-1.83 / 1.81 | znver4 kept | AVX-512 helps the count on Zen 4 (its 512-bit units do not lower the clock); znver4 and the generic AVX-512 build are equal |
+
 Zen 4 Siena (znver4): the first job (54648644, sh04-01n27) measured nothing: its test suite, 5 s elsewhere,
 took 80 min with 10 s of CPU in all (the node waited on its file system) and the job hit its time limit.
 Resubmitted on the build with `level_fast`, that node excluded.

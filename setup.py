@@ -12,7 +12,6 @@ VARIANTS = [
     ("k_avx2", "-march=x86-64-v3"),
     ("k_znver2", "-march=znver2"),
     ("k_avx512", "-march=x86-64-v4"),
-    ("k_skx", "-march=skylake-avx512"),
     ("k_znver4", "-march=znver4"),
 ]
 COMMON = ["-O3", "-std=c++17", "-fopenmp", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fvisibility=hidden",
@@ -26,7 +25,7 @@ class BuildExt(build_ext):
             return self.compiler.compile(["src/engine.cpp"], output_dir=f"{self.build_temp}/{ns}",
                                          macros=[("ED_NS", ns)], include_dirs=["src"], extra_postargs=COMMON + [march])
 
-        with ThreadPoolExecutor(len(VARIANTS)) as pool:  # the six compiles at once
+        with ThreadPoolExecutor(len(VARIANTS)) as pool:  # every build compiles at once
             ext.extra_objects = [o for objs in pool.map(one, VARIANTS) for o in objs]
         super().build_extension(ext)
 

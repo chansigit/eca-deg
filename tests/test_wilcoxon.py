@@ -244,7 +244,7 @@ def test_walking_and_counting_give_the_same_bytes():
 
 def runnable_variants():
     out = []
-    for name in ("sse2", "avx2", "znver2", "avx512", "skx", "znver4"):
+    for name in ("sse2", "avx2", "znver2", "avx512", "znver4"):
         os.environ["ECA_DEG_ARCH"] = name
         try:
             eca_deg.engine_name()
