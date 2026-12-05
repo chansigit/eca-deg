@@ -269,9 +269,12 @@ comparisons, best of 5, Milan dev node; every variant hashed: all give the 0.1.0
 | Block ends precomputed in the BH pass instead of walked per gene (quadratic in a tie block: thousands of genes at z = 0) | 190 us | 770 us | yes (worst case) |
 | Radix on bits 31..63 in 3 passes instead of 20..63 in 4 (insertion sort settles the rest) | 166 us | 733 us | yes |
 | Radix in 4 passes of 8 bits | 167 us | 742 us | no |
+| z order read off the \|z\| order instead of sorted again: the positive z in it, the zeros (its tail, by gene), the negative z backwards with each run of equal z turned back to gene order; same session, alternated with the row above (166 / 738 us) | 140 us | 698 us with a branch on each gene's sign, 626 us without (stores unconditional, the count moves by the sign) | yes, without branches |
 
-Where the full table's time goes now (one comparison): log fold changes 410 us (two expm1 and a log2 per gene,
-libm), z order 154 us, \|z\| order 100 us, BH 67 us, gathering the comparison's column 38 us. In Python,
+Where the full table's time goes (one comparison, before the z order row): output rows 405 us, z order 134 us,
+\|z\| order 95 us, BH 67 us, gathering the comparison's column 37 us. With libm replaced by stand-ins (same loops,
+wrong numbers, to time them): output rows without the two expm1 and the log2 of the log fold change 150 us, BH
+without erfc 11 us: libm is 320 of 740 us (43 %). In Python,
 `pd.DataFrame(dict)` copied every column: 1.0-1.3 s for K562's 17.6 M rows; `copy=False` 0.03-0.14 s. Gene names now
 come as a categorical (one string object per row cost more than the table).
 

@@ -307,7 +307,10 @@ def test_table_ties_and_zeros():
     full = res.table(full=True)
     c, g = full["comparison"].to_numpy(), full["gene"].to_numpy()
     np.testing.assert_allclose(full["pval_adj"], res.pvals_adj[c, g], rtol=1e-12)
-    for k in (1, 7, dense.shape[1] - 1):
+    for cc in range(len(COMPARISONS)):  # z descending, equal z (0 and -0 too) by gene
+        z = res.z[cc]
+        np.testing.assert_array_equal(g[c == cc], np.lexsort((np.arange(len(z)), -z)))
+    for k in range(1, dense.shape[1] + 1):  # cuts inside every tie block, the negative ones too
         top = res.table(top_n=k)
         want = full[full["rank"] < k].reset_index(drop=True)
         np.testing.assert_array_equal(top["gene"], want["gene"])

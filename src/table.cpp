@@ -74,12 +74,6 @@ inline double from_bits(uint64_t u) {
     std::memcpy(&x, &u, 8);
     return x;
 }
-// ascending key = descending z (-0 as +0, so that equal z tie by gene index as in a comparison of doubles)
-inline uint64_t key_z_desc(double z) {
-    const uint64_t u = bits(z == 0.0 ? 0.0 : z);
-    return ~((u >> 63) ? ~u : (u | (uint64_t(1) << 63)));
-}
-
 }  // namespace
 
 void table(const TableIn& in, const TableOut& out) {
@@ -90,7 +84,7 @@ void table(const TableIn& in, const TableOut& out) {
 #pragma omp parallel num_threads(in.n_threads > 0 ? in.n_threads : 1)
     {
         std::vector<int32_t> order(m), ga(m), it(m), pos(m), be(m);
-        std::vector<uint64_t> ka(m), kz(m), kt(m);
+        std::vector<uint64_t> ka(m), kt(m);
         std::vector<double> zt(TB * m), q(m), pb(m);
         std::vector<uint32_t> cnt(4 << 11);
 #pragma omp for schedule(dynamic, 1)
@@ -113,17 +107,30 @@ void table(const TableIn& in, const TableOut& out) {
                     while (r + 1 < m && ka[r + 1] == ka[r]) ++r;
                     return r;
                 };
-                // genes by z descending: the first k
-                if (k < m) {
-                    for (int64_t g = 0; g < m; ++g) order[g] = static_cast<int32_t>(g);
-                    auto by_z = [z](int32_t a, int32_t b) { return z[a] > z[b] || (z[a] == z[b] && a < b); };
-                    std::partial_sort(order.begin(), order.begin() + k, order.end(), by_z);
-                } else {
-                    for (int64_t g = 0; g < m; ++g) {
-                        kz[g] = key_z_desc(z[g]);
-                        order[g] = static_cast<int32_t>(g);
+                // genes by z descending (ties by gene index), the first k, read off the |z| order: the positive z in
+                // it, then the zeros (its tail, by gene), then the negative z backwards with each run of equal z
+                // turned back to gene order (stores unconditional, counts by the sign: no branch on it)
+                {
+                    int64_t n = 0, zs = m;
+                    for (int64_t r = 0; r < m && n < k; ++r) {
+                        order[n] = ga[r];
+                        n += z[ga[r]] > 0.0;
                     }
-                    sort_kv(kz.data(), order.data(), kt.data(), it.data(), cnt.data(), m);
+                    while (zs > 0 && ka[zs - 1] == ~uint64_t(0)) --zs;  // |z| = 0
+                    for (int64_t r = zs; r < m && n < k; ++r) order[n++] = ga[r];
+                    if (n < k) {  // all of the negatives (every gene has its place: n reaches m)
+                        const int64_t n0 = n;
+                        for (int64_t r = zs - 1; r >= 0; --r) {
+                            order[n] = ga[r];
+                            n += z[ga[r]] < 0.0;
+                        }
+                        for (int64_t i = n0; i + 1 < n;) {
+                            int64_t j = i + 1;
+                            while (j < n && z[order[j]] == z[order[i]]) ++j;
+                            std::reverse(order.begin() + i, order.begin() + j);
+                            i = j;
+                        }
+                    }
                 }
                 // the head of the |z| order that matters: up to the first block whose p exceeds every output's term
                 int64_t J = m;
