@@ -417,6 +417,24 @@ against 4.3-17 s. At 8 threads from host memory 0.88 / 0.92 s, from device memor
 the time is now the table on the host (0.24-0.25 s at 16 threads): engine 0.17-0.20 s (layout 0.043 s, per-gene
 kernel 0.055 s, pack and count 0.036 s, download 0.024 s).
 
+The result table on the GPU (branch `gpu-table-experiment`, not kept). The engine kept its results on the device;
+per batch of comparisons a kernel built both key sets (|z| and z, gene order for ties), `cub::DeviceSegmentedSort`
+sorted them, one block per comparison did BH with a reverse block scan, and a kernel wrote the rows, which came down
+through the pinned buffers while the host touched the caller's fresh pages. Same bytes as the CPU table on K562 vs
+rest and vs control (tests on the L40S: 30 passed). L40S node (Xeon Gold 6426Y, 4 NUMA nodes, kernel 3.10), K562 vs
+rest from device memory, full table (17.6 M rows), 16 threads, jobs 54802399 and 54803839:
+
+| | GPU table | CPU table (this branch's CPU table: msun, transposed tile, vector logFC) |
+|---|---|---|
+| `table(full=True)`, numpy's default pages | 0.175-0.189 s (C++ 0.130-0.143 s: device work 0.014, touching the host pages 0.047, download 0.054-0.059, device frees 0.025) | 0.146-0.151 s |
+| the same with `NUMPY_MADVISE_HUGEPAGE=1` | 0.130 s (touch 0.013-0.015, download 0.053, frees 0.026) | 0.106 s |
+| batches of 2,058 / 512 / 128 comparisons | 0.189 / 0.180 / 0.175 s | — |
+| 8 threads (job 54802399) | 0.262 s | 0.217-0.223 s |
+
+Dropped: the device does its part in 14 ms; the rest is bringing 0.92 GB of rows to the host (52 bytes a row),
+which the CPU table writes in place. The GPU engine's results now go to the CPU table: from device memory K562 vs
+rest is the engine (0.205 s) plus 0.15 s.
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |
