@@ -30,6 +30,6 @@ class BuildExt(build_ext):
         super().build_extension(ext)
 
 
-ext = Extension("eca_deg._core", ["eca_deg/_core.pyx", "src/dispatch.cpp", "src/table.cpp"], include_dirs=["src"], language="c++", depends=["src/engine.cpp", "src/eca_deg.hpp"],
+ext = Extension("eca_deg._core", ["eca_deg/_core.pyx", "src/dispatch.cpp", "src/table.cpp"], include_dirs=["src"], language="c++", depends=["src/engine.cpp", "src/eca_deg.hpp", "src/emath.hpp"],
                 extra_compile_args=COMMON + ["-march=x86-64"], extra_link_args=["-fopenmp"])
 setup(ext_modules=cythonize([ext], language_level=3), cmdclass={"build_ext": BuildExt})

@@ -39,7 +39,9 @@ to 3.13. Elsewhere build from source (below). `tools/build-wheels.sh` builds the
 
 The engine (`src/engine.cpp`) is compiled five times (baseline x86-64, AVX2, Zen 2, AVX-512, Zen 4);
 `src/dispatch.cpp` picks one at import for the CPU it runs on (Skylake-SP gets the AVX2 build), `ECA_DEG_ARCH=<name>` forces one. All builds use
-`-ffp-contract=off` and no fast-math, and give the same bytes.
+`-ffp-contract=off` and no fast-math, and give the same bytes. The result table's exp, expm1, log2 and erfc are
+FreeBSD msun's (`src/emath.hpp`), not the system's: the system libm differs between machines, so p values and fold
+changes would too.
 
 ```bash
 pip install .            # or: python setup.py build_ext --inplace

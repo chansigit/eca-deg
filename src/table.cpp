@@ -1,4 +1,5 @@
-// Result tables, compiled once for baseline x86-64 (libm calls only here, never in the engine variants).
+// Result tables, compiled once for baseline x86-64 (the math functions only here, never in the engine variants;
+// emath.hpp's, not the system's, so that every machine and the GPU give the same bytes).
 // Per comparison: its genes by z (highest first, ties by gene index), the first k of them, with p, BH-adjusted p
 // over all genes, log fold change and fractions. BH: genes by |z| descending (p ascending), q = suffix minimum of
 // p * m / rank over the last positions of the tie blocks; a gene's adjusted p is q at the last position of its tie
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "eca_deg.hpp"
+#include "emath.hpp"
 
 namespace ed {
 
@@ -86,12 +88,24 @@ void table(const TableIn& in, const TableOut& out) {
         std::vector<int32_t> order(m), ga(m), it(m), pos(m), be(m);
         std::vector<uint64_t> ka(m), kt(m);
         std::vector<double> zt(TB * m), q(m), pb(m);
+        const bool wide = k * 8 > m;  // most genes go out: the tile's means and counts contiguous too
+        std::vector<float> m1t(wide ? TB * m : 0), m2t(wide ? TB * m : 0);
+        std::vector<int32_t> n1t(wide ? TB * m : 0), n2t(wide ? TB * m : 0);
         std::vector<uint32_t> cnt(4 << 11);
 #pragma omp for schedule(dynamic, 1)
         for (int64_t t = 0; t < tiles; ++t) {
             const int64_t c0 = t * TB, nt = std::min(TB, C - c0);
             for (int64_t g = 0; g < m; ++g)  // the tile's columns, contiguous
                 for (int64_t i = 0; i < nt; ++i) zt[i * m + g] = in.z[g * in.ld + c0 + i];
+            if (wide)
+                for (int64_t g = 0; g < m; ++g)
+                    for (int64_t i = 0; i < nt; ++i) {
+                        const int64_t e = g * in.ld + c0 + i;
+                        m1t[i * m + g] = in.mean1[e];
+                        m2t[i * m + g] = in.mean2[e];
+                        n1t[i * m + g] = in.nz1[e];
+                        n2t[i * m + g] = in.nz2[e];
+                    }
             for (int64_t i = 0; i < nt; ++i) {
                 const int64_t c = c0 + i;
                 const double* z = zt.data() + i * m;
@@ -141,12 +155,12 @@ void table(const TableIn& in, const TableOut& out) {
                         const int64_t e = block_end(pos[order[r]]);
                         need = std::max(need, e + 1);
                         if (az(e) != 0.0)
-                            theta = std::max(theta, std::erfc(az(e) * M_SQRT1_2) * dm / static_cast<double>(e + 1));
+                            theta = std::max(theta, em::erfc(az(e) * M_SQRT1_2) * dm / static_cast<double>(e + 1));
                     }
                     int64_t lo = need, hi = m;  // first position >= need with p > theta (p rises along the order)
                     while (lo < hi) {
                         const int64_t mid = (lo + hi) / 2;
-                        if (std::erfc(az(mid) * M_SQRT1_2) > theta) hi = mid;
+                        if (em::erfc(az(mid) * M_SQRT1_2) > theta) hi = mid;
                         else lo = mid + 1;
                     }
                     J = lo;
@@ -158,7 +172,7 @@ void table(const TableIn& in, const TableOut& out) {
                     if (r == J - 1 || ka[r] != ka[r + 1]) {
                         be[r] = static_cast<int32_t>(r);
                         const double a = az(r);
-                        const double p = a != 0.0 ? std::erfc(a * M_SQRT1_2) : 1.0;
+                        const double p = a != 0.0 ? em::erfc(a * M_SQRT1_2) : 1.0;
                         pb[r] = p;
                         if (a != 0.0) run = std::min(run, p * dm / static_cast<double>(r + 1));
                     } else {
@@ -175,11 +189,13 @@ void table(const TableIn& in, const TableOut& out) {
                     out.z[o] = z[g];
                     out.p[o] = pb[b];
                     out.padj[o] = q[b];
-                    const double e1 = std::expm1(static_cast<double>(in.mean1[e])),
-                                 e2 = std::expm1(static_cast<double>(in.mean2[e]));
-                    out.logfc[o] = std::log2((e1 + 1e-9) / (e2 + 1e-9));
-                    out.pct1[o] = in.nz1[e] / n1;
-                    out.pct2[o] = in.nz2[e] / n2;
+                    const int64_t et = i * m + g;
+                    const float a1 = wide ? m1t[et] : in.mean1[e], a2 = wide ? m2t[et] : in.mean2[e];
+                    const int32_t c1 = wide ? n1t[et] : in.nz1[e], c2 = wide ? n2t[et] : in.nz2[e];
+                    const double e1 = em::expm1(static_cast<double>(a1)), e2 = em::expm1(static_cast<double>(a2));
+                    out.logfc[o] = em::log2((e1 + 1e-9) / (e2 + 1e-9));
+                    out.pct1[o] = c1 / n1;
+                    out.pct2[o] = c2 / n2;
                 }
             }
         }
