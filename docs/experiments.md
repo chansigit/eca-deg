@@ -435,6 +435,12 @@ Dropped: the device does its part in 14 ms; the rest is bringing 0.92 GB of rows
 which the CPU table writes in place. The GPU engine's results now go to the CPU table: from device memory K562 vs
 rest is the engine (0.205 s) plus 0.15 s.
 
+With the CPU table (its columns now from C++; job 54804605, another L40S node of the same kind, 29 tests passed on
+the card), K562 from device memory at 16 threads: vs rest 0.404 s (engine 0.215 + table 0.185), vs control 0.398 s,
+against 0.45-0.47 s before and rapids' 1.35-1.50 s (3.4-3.7x); at 8 threads 0.47 s as before (the table 0.25 s).
+From host memory 0.84-0.93 s at 16 threads, the engine 0.67-0.74 s against 0.52-0.60 s on the earlier node: the host
+packing is bound by the node's memory, and the engine did not change.
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |
