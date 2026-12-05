@@ -230,6 +230,40 @@ inline void put(const Ctx& c, int64_t j, int32_t ci, int64_t u2, int64_t na, int
     c.o->mean2[e] = static_cast<float>(static_cast<double>(lsr) / (c.lpu * static_cast<double>(nr)));
 }
 
+#ifndef ED_HIST
+#define ED_HIST 2
+#endif
+// h[l]++ for the levels l in [p, pe). ED_HIST 0: the plain loop; 1: four at a time; 2: four at a time, each increment
+// a load, an add and a store (Intel splits an increment in memory at an indexed address into four uops)
+inline void hist(int32_t* h, const u16* p, const u16* pe) {
+#if ED_HIST >= 1
+    for (; pe - p >= 4; p += 4) {
+        const u32 a = p[0], b = p[1], d = p[2], e = p[3];
+#if ED_HIST == 2
+        int32_t x;
+        x = h[a];
+        asm("" : "+r"(x));
+        h[a] = x + 1;
+        x = h[b];
+        asm("" : "+r"(x));
+        h[b] = x + 1;
+        x = h[d];
+        asm("" : "+r"(x));
+        h[d] = x + 1;
+        x = h[e];
+        asm("" : "+r"(x));
+        h[e] = x + 1;
+#else
+        h[a]++;
+        h[b]++;
+        h[d]++;
+        h[e]++;
+#endif
+    }
+#endif
+    for (; p != pe; ++p) h[*p]++;
+}
+
 // Sum of t^3 - t over the levels of a histogram (b == nullptr) or of the sum of two.
 inline u128 tie_sum(const int32_t* a, const int32_t* b, int64_t n, bool small, bool tiny) {
     if (tiny) {  // vector doubles: AVX2 has no 64-bit integer multiply, so int64 cubes cost five multiplies a lane
@@ -335,12 +369,12 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
                 st += S.cst[q];
             }
             if (c.uN[k] == c.N) {
-                for (int64_t e = 0; e < len; ++e) h[s[e]]++;
+                hist(h, s, s + len);
                 return st;
             }
             for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q)
                 runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
-                    for (; p != pe; ++p) h[*p]++;
+                    hist(h, p, pe);
                 });
             return st;
         });
@@ -365,7 +399,7 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
         int64_t nr = 0, rs = 0, lsr = 0, Lr = 1, Lw = 1;  // the levels of the references, and of the targets
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
             runs<ONE>(c, t.job_ref[m], s, go, base, [&](const u16* p, const u16* pe) {
-                for (; p != pe; ++p) hr[*p]++;
+                hist(hr, p, pe);
             });
             rs += S.cst[t.job_ref[m]];
             lsr += S.cls[t.job_ref[m]];
@@ -451,7 +485,7 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
         int32_t* hh = hg + (q - q0) * Lp;
         std::memset(hh, 0, top[q] * sizeof(int32_t));
         runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
-            for (; p != pe; ++p) hh[*p]++;
+            hist(hh, p, pe);
         });
         hh[0] += static_cast<int32_t>(c.size[q] - S.cst[q]);
     }
