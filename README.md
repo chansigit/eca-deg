@@ -22,7 +22,7 @@ res.table(top_n=50, names=var_names)                             # long table, g
 - The test is the normal approximation of the Mann-Whitney U, tie-corrected (`tie_correct=True`), no continuity
   correction; `pvals_adj` is Benjamini-Hochberg over all genes of a comparison; `logfc` is
   `log2((expm1(mean1) + 1e-9) / (expm1(mean2) + 1e-9))` of the level means; `pct1`/`pct2` count nonzero cells.
-- Results do not depend on the number of threads or on the CPU.
+- Results do not depend on the number of threads, on the CPU, or on the GPU.
 
 Speed notes for callers (measured in docs/experiments.md):
 
@@ -37,11 +37,22 @@ More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept
 ## Install
 
 ```bash
-pip install eca-deg -f https://github.com/chansigit/eca-deg/releases/expanded_assets/v0.1.0
+pip install eca-deg -f https://github.com/chansigit/eca-deg/releases/expanded_assets/v0.1.1
 ```
 
 The release has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9
-to 3.13. Elsewhere build from source (below). `tools/build-wheels.sh` builds the release wheels.
+to 3.13, and carry the GPU engine. Elsewhere build from source (below). `tools/build-wheels.sh` builds the release
+wheels.
+
+## GPU
+
+`wilcoxon(..., device="gpu")` runs the same tests on an NVIDIA GPU and gives the same bytes as the CPU. `X` may be a
+scipy matrix in host memory or a `cupyx.scipy.sparse` CSR matrix already on the GPU (read where it is). The engine
+(`eca_deg/_gpu.so`, `src/gpu.cu`) carries the CUDA runtime and needs only the driver: machine code for V100 to
+H100 (compute capability 7.0 to 9.0) and PTX for newer GPUs; a CUDA 12 driver. Limits of this version: at most
+65,536 genes, fewer than 2^21 cells, and the matrix's levels must fit on the GPU. The result table is built on the
+CPU. K562 (310 k cells, 2,058 groups) every group against the rest with the full table, on one L40S: 0.40 s from
+GPU memory, against 1.35-1.50 s for rapids-singlecell's exact Wilcoxon (docs/experiments.md).
 
 ## Build
 
@@ -52,6 +63,7 @@ FreeBSD msun's (`src/emath.hpp`), not the system's: the system libm differs betw
 changes would too.
 
 ```bash
+bash build_gpu.sh        # optional: the GPU engine, eca_deg/_gpu.so (nvcc from CUDA 12.8, -fmad=false)
 pip install .            # or: python setup.py build_ext --inplace
-python -m pytest tests
+python -m pytest tests   # tests/test_gpu.py runs where _gpu.so and a GPU are
 ```

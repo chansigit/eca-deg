@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-deg"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fast Wilcoxon rank-sum tests for single-cell clusters, built for the ECA project"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -20,6 +20,9 @@ test = ["pytest", "pandas"]
 
 [tool.setuptools]
 packages = ["eca_deg"]
+
+[tool.setuptools.package-data]
+eca_deg = ["_gpu.so"]  # the GPU engine, when build_gpu.sh made it
 
 [tool.setuptools.exclude-package-data]
 "*" = ["*.cpp", "*.pyx"]

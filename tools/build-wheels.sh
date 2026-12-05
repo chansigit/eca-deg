@@ -7,6 +7,8 @@
 #          version gets the commit (0.1.0+g1234567) so the wheel names its source.
 # auditwheel puts libgomp into each wheel. setup.py compiles the C++ engine for all five CPU families whatever the build
 # machine, so any x86-64 machine can build. Images: MANYLINUX_IMG and TRIXIE_IMG (.sif files; pulled when missing).
+# CUDA_HOME=<CUDA 12.8 toolkit>: the GPU engine (eca_deg/_gpu.so, build_gpu.sh) is built once in the manylinux image
+# (glibc 2.28; newer glibc headers clash with CUDA 12.8's) and goes into every wheel; without it, CPU-only wheels.
 # The build dependencies come from PyPI. The export stays in $TMPDIR (printed).
 set -euo pipefail
 KIND=${1:?general or image}; REF=${2:-HEAD}
@@ -15,9 +17,17 @@ OUT=${OUT:?OUT=<dir for the wheels>}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 SHA=$(git -C "$SRC" rev-parse --verify "$REF^{commit}")
 T=$(mktemp -d "${TMPDIR:-/tmp}/eca-deg-wheels.XXXXXX"); echo "building $KIND wheels of $SHA in $T"
 git -C "$SRC" archive --prefix=src/ "$SHA" | tar x -C "$T"
+MIMG=${MANYLINUX_IMG:-$T/manylinux_2_28_x86_64.sif}
+if [ -n "${CUDA_HOME:-}" ]; then
+  [ -f "$MIMG" ] || apptainer pull "$MIMG" docker://quay.io/pypa/manylinux_2_28_x86_64
+  apptainer exec --cleanenv --bind "$T,$CUDA_HOME" --pwd "$T/src" "$MIMG" bash -euo pipefail -c \
+    "export PATH=$CUDA_HOME/bin:\$PATH; gcc --version | head -1; nvcc --version | tail -1; bash build_gpu.sh 2>&1 | grep -v deprecated-gpu-targets"
+else
+  echo "no CUDA_HOME: wheels without the GPU engine"
+fi
 case $KIND in
   general)
-    IMG=${MANYLINUX_IMG:-$T/manylinux_2_28_x86_64.sif}
+    IMG=$MIMG
     [ -f "$IMG" ] || apptainer pull "$IMG" docker://quay.io/pypa/manylinux_2_28_x86_64
     SCRIPT='gcc --version | head -1
       for py in cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do

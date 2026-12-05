@@ -12,7 +12,7 @@ import numpy as np
 
 from ._core import engine_name, make_table, run_engine
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["Result", "engine_name", "wilcoxon"]
 
 
@@ -150,7 +150,8 @@ def wilcoxon(
     n_threads: default the CPUs this process may use. Results do not depend on it.
     block_entries: values copied per pass (2 bytes each); default 256 per row, between 2^24 and 2^27. Results do not
        depend on it.
-    device: "cpu", or "gpu" for the CUDA engine (the same bytes; needs eca_deg/_gpu.so, built with ECA_DEG_CUDA=1).
+    device: "cpu", or "gpu" for the CUDA engine (the same bytes; needs eca_deg/_gpu.so: in the release wheels; from source
+       `bash build_gpu.sh` before installing).
        With "gpu", X may also be a cupyx.scipy.sparse CSR matrix: it is read where it is, on the GPU.
     """
     if device not in ("cpu", "gpu"):
@@ -159,7 +160,7 @@ def wilcoxon(
     if device == "gpu":
         gpu_lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_gpu.so")
         if not os.path.exists(gpu_lib):
-            raise RuntimeError("eca-deg was built without its GPU engine (build with ECA_DEG_CUDA=1)")
+            raise RuntimeError("eca-deg was installed without its GPU engine (eca_deg/_gpu.so: bash build_gpu.sh, then install)")
         gpu_lib = os.fsencode(gpu_lib)
     mat, keep = _matrix(X)
     if mat.get("on_device") and device != "gpu":
