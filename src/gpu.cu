@@ -266,29 +266,50 @@ __global__ void __launch_bounds__(NT) count_kernel(const u32* packed, const i64*
     }
 }
 
-// A CSR matrix already on the device, packed there: a warp per included row (row p of the group order to
-// out[roff[p]...]), the host packing's branch-free level and its checks raised as flag[0]; flag[1] the highest level.
-template <class V, class I>
-__global__ void __launch_bounds__(NT) pack_kernel(const V* data, const I* idx, const i64* ptr, const i64* perm,
-                                                  const i64* roff, i64 N, i64 ng, double lpu, u32* out, int* flag) {
+// A CSR matrix already on the device, without a packed copy. Count: a warp per included row (row p of the group
+// order, its group from the rows' group starts gsz), one more in cnt[g * ng + gene] per stored value, reading only the
+// indices; their structure (sorted, in range) raised as flag[0]. Scatter: the same rows again, each value's level to
+// its place (cursors as scatter_kernel's), the value checks as flag[0], the highest level as flag[1]. Per value 4 + 8
+// bytes read and 2 written, against 8 + 4 + 4 read and 4 + 2 written through the packed copy.
+template <class I>
+__global__ void __launch_bounds__(NT) count_csr_kernel(const I* idx, const i64* ptr, const i64* perm, i64 N,
+                                                       const i64* gsz, int G, int ng, int* cnt, int* flag) {
     const i64 p = static_cast<i64>(blockIdx.x) * NW + threadIdx.x / 32;
-    if (p >= N) return;  // the whole warp
-    const int lane = threadIdx.x & 31;
+    if (p >= N) return;
+    const int lane = threadIdx.x & 31, g = group_of(gsz, G, p);
     const i64 a = ptr[perm[p]], n = ptr[perm[p] + 1] - a;
-    u32* o = out + roff[p];
+    int* c = cnt + static_cast<i64>(g) * ng;
+    int bad = 0;
+    for (i64 q = lane; q < n; q += 32) {
+        const i64 j = static_cast<i64>(idx[a + q]);
+        const bool ok = j >= 0 && j < ng && (q == 0 || j > static_cast<i64>(idx[a + q - 1]));
+        bad |= !ok;
+        if (ok) atomicAdd(c + j, 1);
+    }
+    if (__any_sync(0xffffffffu, bad) && lane == 0) atomicOr(flag, 1);
+}
+template <class V, class I>
+__global__ void __launch_bounds__(NT) scatter_csr_kernel(const V* data, const I* idx, const i64* ptr, const i64* perm,
+                                                         i64 N, const i64* gsz, int G, int ng, double lpu, int* cur,
+                                                         const i64* gstart, u16* lev, int* flag) {
+    const i64 p = static_cast<i64>(blockIdx.x) * NW + threadIdx.x / 32;
+    if (p >= N) return;
+    const int lane = threadIdx.x & 31, g = group_of(gsz, G, p);
+    const i64 a = ptr[perm[p]], n = ptr[perm[p] + 1] - a;
+    int* c = cur + static_cast<i64>(g) * ng;
     constexpr double LIM = MAX_LEVEL + 2.0;
     int bad = 0, m = 0;
     for (i64 q = lane; q < n; q += 32) {
         const double xd = static_cast<double>(data[a + q]);
-        double v = xd * lpu + 0.5;
+        double v = xd * lpu + 0.5;  // the host packing's branch-free level (pack_sparse)
         v = v < LIM ? v : LIM;
         const double lo = xd != 0.0 ? 1.0 : 0.0;
         v = v > lo ? v : lo;
         const int l = static_cast<int>(v);
         m = l > m ? l : m;
-        const i64 j = static_cast<i64>(idx[a + q]);
-        bad |= (xd < 0.0) | (j < 0) | (j >= ng) | (q > 0 && j <= static_cast<i64>(idx[a + q - 1]));
-        o[q] = static_cast<u32>(j) << 16 | static_cast<u32>(l);
+        bad |= xd < 0.0;
+        const int j = static_cast<int>(idx[a + q]);  // checked by the count
+        lev[gstart[j] + atomicAdd(c + j, 1)] = static_cast<u16>(l);
     }
     bad |= m > MAX_LEVEL;
     for (int s = 16; s; s >>= 1) m = max(m, __shfl_down_sync(0xffffffffu, m, s));
@@ -299,10 +320,14 @@ __global__ void __launch_bounds__(NT) pack_kernel(const V* data, const I* idx, c
     }
 }
 template <class V, class I>
-void launch_pack(const void* data, const void* idx, const i64* ptr, const i64* perm, const i64* roff, i64 N, i64 ng,
-                 double lpu, u32* out, int* flag) {
-    pack_kernel<V, I><<<static_cast<int>((N + NW - 1) / NW), NT>>>(static_cast<const V*>(data), static_cast<const I*>(idx),
-                                                                   ptr, perm, roff, N, ng, lpu, out, flag);
+void launch_csr(bool scatter, const void* data, const void* idx, const i64* ptr, const i64* perm, i64 N,
+                const i64* gsz, int G, int ng, double lpu, int* cnt, const i64* gstart, u16* lev, int* flag) {
+    const int blocks = static_cast<int>((N + NW - 1) / NW);
+    if (scatter)
+        scatter_csr_kernel<V, I><<<blocks, NT>>>(static_cast<const V*>(data), static_cast<const I*>(idx), ptr, perm, N,
+                                                 gsz, G, ng, lpu, cnt, gstart, lev, flag);
+    else
+        count_csr_kernel<I><<<blocks, NT>>>(static_cast<const I*>(idx), ptr, perm, N, gsz, G, ng, cnt, flag);
 }
 
 // Per gene: each group's start in the gene's segment (in place of its count) and the gene's total.
@@ -647,7 +672,7 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     DBuf<u16> dlev;
     DBuf<i64> dgentry, dtotal, dgstart;
     DBuf<int> dcnt;
-    dpacked.alloc(nnz, "device memory for the values");
+    if (!M.on_device) dpacked.alloc(nnz, "device memory for the values");  // a matrix on the device is read twice instead
     upload(dgentry, gentry.data(), G + 1, "copy the group offsets");
     dcnt.alloc(static_cast<i64>(G) * ng, "device memory for the counts per group and gene");
     ck(cudaMemset(dcnt.p, 0, static_cast<size_t>(G) * ng * sizeof(int)), "memset");
@@ -660,27 +685,27 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     int err = 0, maxl = 0;
     const double lpu = T.levels_per_unit;
     double pack_s = 0;
-    if (M.on_device) {  // the caller's CSR on this device: packed there, then counted
-        if (M.dense) throw std::invalid_argument("a matrix on the GPU must be CSR");
-        ck(cudaDeviceSynchronize(), "synchronize");  // the caller's work on its arrays
-        DBuf<i64> dperm, droff, dptr;
-        DBuf<int> dflag;
-        upload(dperm, perm.data(), N, "upload");
-        upload(droff, roff.data(), N + 1, "upload");
-        upload(dptr, M.indptr, R + 1, "upload");
-        upload(dflag, std::vector<int>(2, 0).data(), 2, "upload");
-        auto go = M.f64 ? (M.idx64 ? launch_pack<double, int64_t> : launch_pack<double, int32_t>)
-                        : (M.idx64 ? launch_pack<float, int64_t> : launch_pack<float, int32_t>);
-        if (N > 0) go(M.data, M.indices, dptr.p, dperm.p, droff.p, N, ng, lpu, dpacked.p, dflag.p);
-        ck(cudaGetLastError(), "pack");
+    DBuf<i64> dperm, dptr, dgsz;  // a matrix on the device: rows in group order, its indptr, the groups' first rows
+    DBuf<int> dflag;
+    auto csr = [&](bool scatter) {  // count (structure checked) or scatter (values checked): the error and highest level
+        auto go = M.f64 ? (M.idx64 ? launch_csr<double, int64_t> : launch_csr<double, int32_t>)
+                        : (M.idx64 ? launch_csr<float, int64_t> : launch_csr<float, int32_t>);
+        if (N > 0) go(scatter, M.data, M.indices, dptr.p, dperm.p, N, dgsz.p, G, static_cast<int>(ng), lpu, dcnt.p,
+                      dgstart.p, dlev.p, dflag.p);
+        ck(cudaGetLastError(), scatter ? "scatter" : "count");
         int fl[2];
         ck(cudaMemcpy(fl, dflag.p, sizeof fl, cudaMemcpyDeviceToHost), "flags");
         err = fl[0];
         maxl = fl[1];
-        if (!err && nnz > 0)
-            count_kernel<<<static_cast<int>((nnz + TILE - 1) / TILE), NT>>>(dpacked.p, dgentry.p, G, 0, nnz,
-                                                                           static_cast<int>(ng), dcnt.p);
-        ck(cudaGetLastError(), "count");
+    };
+    if (M.on_device) {  // the caller's CSR on this device: counted here, scattered after the scan
+        if (M.dense) throw std::invalid_argument("a matrix on the GPU must be CSR");
+        ck(cudaDeviceSynchronize(), "synchronize");  // the caller's work on its arrays
+        upload(dperm, perm.data(), N, "upload");
+        upload(dptr, M.indptr, R + 1, "upload");
+        upload(dgsz, gsize.data(), G + 1, "upload");
+        upload(dflag, std::vector<int>(2, 0).data(), 2, "upload");
+        csr(false);
     }
     for (i64 p0 = 0, c = 0; !M.on_device && p0 < N; ++c) {
         const i64 p1 = std::upper_bound(roff.begin() + p0 + 1, roff.end(), roff[p0] + CH) - roff.begin() - 1;
@@ -721,10 +746,10 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         }
         p0 = p1;
     }
-    if (err) {
+    auto named = [&]() {  // the CPU's error: a copy of a matrix on the device to name it
         ck(cudaDeviceSynchronize(), "synchronize");
         if (!M.on_device) return name_error(M, perm, ng, lpu);
-        const i64 n = M.indptr[R], vs = M.f64 ? 8 : 4, is = M.idx64 ? 8 : 4;  // a copy to name it
+        const i64 n = M.indptr[R], vs = M.f64 ? 8 : 4, is = M.idx64 ? 8 : 4;
         std::vector<char> hd(n * vs + 1), hi(n * is + 1);
         ck(cudaMemcpy(hd.data(), M.data, n * vs, cudaMemcpyDeviceToHost), "copy the matrix");
         ck(cudaMemcpy(hi.data(), M.indices, n * is, cudaMemcpyDeviceToHost), "copy the matrix");
@@ -733,7 +758,8 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         H.indices = hi.data();
         H.on_device = false;
         return name_error(H, perm, ng, lpu);
-    }
+    };
+    if (err) return named();
     mark();
     dtotal.alloc(ng + 1, "gene totals");
     ck(cudaMemset(dtotal.p, 0, (ng + 1) * sizeof(i64)), "memset");
@@ -748,9 +774,13 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         ck(cub::DeviceScan::ExclusiveSum(tmp.p, tb, dtotal.p, dgstart.p, ng + 1), "scan");
     }
     dlev.alloc(nnz, "device memory for the levels");
-    if (nnz > 0)
+    if (M.on_device) {
+        csr(true);
+        if (err) return named();
+    } else if (nnz > 0) {
         scatter_kernel<<<static_cast<int>((nnz + TILE - 1) / TILE), NT>>>(dpacked.p, dgentry.p, G, nnz,
                                                                           static_cast<int>(ng), dcnt.p, dgstart.p, dlev.p);
+    }
     ck(cudaGetLastError(), "scatter");
     dpacked.release();
     dtotal.release();

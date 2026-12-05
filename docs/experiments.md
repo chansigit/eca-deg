@@ -441,6 +441,20 @@ against 0.45-0.47 s before and rapids' 1.35-1.50 s (3.4-3.7x); at 8 threads 0.47
 From host memory 0.84-0.93 s at 16 threads, the engine 0.67-0.74 s against 0.52-0.60 s on the earlier node: the host
 packing is bound by the node's memory, and the engine did not change.
 
+A matrix on the device without a packed copy (12-05, branch `gpu-fused`): the count reads the CSR's indices in place
+(a warp per row in group order, one more per (group, gene), the structure checks there), the scatter reads the CSR
+again after the scan and puts each value's level at its place (the value checks and the highest level there). Per
+value 4 + 8 bytes read and 2 written, against 8 + 4 + 4 read and 4 + 2 written through the 4-byte packed copy, and
+no packed copy in device memory. Job 54835528 (L40S, Xeon Gold 6426Y, 16 CPUs), 37 tests passed on the card, K562
+from device memory, 16 threads, median of 3, two rounds alternated: engine vs rest 0.210-0.214 → 0.179 s, vs control
+0.207-0.208 → 0.171-0.192 s (whole call with the full table 0.389-0.399 → 0.352-0.373 s); pack, upload and count
+0.035 → 0.010 s, the rest unchanged; the card's peak memory 15.5 → 11.7 GB. Kept.
+
+Same job, two side measurements. The host path with `numactl --interleave=all` around the process: engine 0.609 /
+0.614 s plain against 0.366 / 0.642 s interleaved (two rounds; no steady difference on this 4-NUMA-node machine).
+`table(top_n=50)` instead of the full table on the device path: 0.024-0.025 s against 0.18 s, so a top-50 call
+takes 0.23 s in all (engine 0.21 s).
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |
