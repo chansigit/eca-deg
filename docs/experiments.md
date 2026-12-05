@@ -341,6 +341,30 @@ Packing 0.63 -> 0.40 s at 8 threads, but 16 threads pack no faster: about 18 GB 
 4 written plus the write's read for ownership, per value) in 0.4 s, 45 GB/s, the memory of this node; download
 0.16 -> 0.045 s (the faults were the cost). Fat's per-gene kernel (0.26 s, 42,128 genes) is now its largest part.
 
+Matrix on the GPU (202ed41): a cupyx CSR matrix is packed where it is, a warp per row, and only indptr comes to the
+host. H100 node (sh04-01n01, Xeon 8462Y+), K562 vs rest, `wilcoxon(device="gpu")` plus the full table (17.6 M
+rows): from host memory 0.85-0.92 s at 8 threads; from device memory 0.36-0.39 s at 16 threads, of which the engine
+0.115-0.127 s (pack, upload and count 0.013 s, layout 0.027 s, per-gene kernel 0.021 s, download 0.018 s) and the
+table on the CPU the rest.
+
+Against rapids-singlecell on the same card (job 54785660, L40S, Xeon Gold 6426Y, 16 CPUs; 202ed41, `gpu/job_gpu4.sh`
+in the run directory). Median of three calls after the first; eca-deg's time is `wilcoxon()` plus `table(full=True)`
+(every gene of every comparison with z, p, BH, logFC and both fractions), rapids' is `rsc.tl.rank_genes_groups` with
+`tie_correct=True`, every gene, no fractions. Input in host memory (scipy CSR) or already on the card (cupyx CSR):
+
+| Task | Input | eca-deg 16 threads (engine) | rsc 0.18.1 wilcoxon | rsc 0.19.0rc2 wilcoxon | rsc wilcoxon_binned (0.18.1 / 0.19.0rc2) |
+|---|---|---|---|---|---|
+| K562 vs rest | host | 0.77 s (0.52 s) | 1.83 s | 1.64 s | 15.6 / 15.0 s |
+| | device | 0.45 s (0.21 s) | 1.50 s | 1.35 s | 11.0 / 11.0 s |
+| K562 vs control | host | 0.71 s (0.46 s) | 2.03 s | 1.18 s | 54.0 / 54.2 s |
+| | device | 0.45 s (0.20 s) | 1.49 s | 0.92 s | 43.8 / 44.0 s |
+
+eca-deg is 2.0-3.3x faster than rapids' exact test on the same card (1.7-2.1x from host memory) and 24-97x faster
+than its binned one; first calls 0.63-1.5 s against rapids' 1.0-9.2 s (it compiles kernels), imports 0.4-0.5 s
+against 4.3-17 s. At 8 threads from host memory 0.88 / 0.92 s, from device memory 0.58 s. On the device path half
+the time is now the table on the host (0.24-0.25 s at 16 threads): engine 0.17-0.20 s (layout 0.043 s, per-gene
+kernel 0.055 s, pack and count 0.036 s, download 0.024 s).
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |
