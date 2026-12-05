@@ -238,13 +238,27 @@ engine's buffers and the output arrays) or `numactl --interleave=all` ("all"). M
 | all interleaved, threads free / spread | 0.343 / 0.343 (0.410 / 0.344) | 0.509 / 0.507 | 0.915 / 0.913 |
 
 All interleaved is the fastest and the steadiest everywhere (1.1-1.6x the default's median, 1.5-1.6x its first
-call); binding adds nothing to it. At 32 threads the matrix's placement decides (one domain: 0.466 s); at 8-16 the
-engine's own memory does, mostly on the first calls. Input interleaved alone is noisy: NUMA balancing migrates
-the pages once the policy is back to default (an explicit interleave policy is not migrated). The default speeds
-up over calls as the balancing moves the matrix's pages (16 threads: N0 0 -> 0.78 M pages). Not in the library:
-`numactl --interleave=all` around the process gives the best row; it is the caller's choice (a process whose CPUs
-sit in one domain would only make half its memory remote). The library could interleave its own buffers when its
-threads span domains (the "engine" row: first call 20-34 % faster at 8-16 threads) if callers should not have to.
+call); binding adds nothing to it. At 32 threads the matrix's placement decides (one domain: 0.466 s).
+Input interleaved alone is noisy: NUMA balancing migrates the pages once the policy is back to default (an explicit
+interleave policy is not migrated). The default speeds up over calls as the balancing moves the matrix's pages (16
+threads: N0 0 -> 0.78 M pages).
+
+The library interleaving its own memory (tried, owner's request 12-05; `numa-interleave-library.patch` in the run
+directory): when the process's CPUs span two or more nodes, `mbind(MPOL_INTERLEAVE)` on the stream, the group
+starts and the five result arrays before their first touch (numa_maps showed `interleave:0-1`). Job 54803677, the
+same node type, off / on alternated twice, the matrix wherever the load put it:
+
+| | 32 threads | 16 threads | 8 threads |
+|---|---|---|---|
+| off (2 rounds) | 0.481 / 0.517 | 0.673 / 0.759 (first 0.83-0.85) | 1.371 / 0.957 (first 1.48-1.56) |
+| on (2 rounds) | 0.526 / 0.518 | 0.789 / 0.678 (first 0.88-0.91) | 0.982 / 0.970 (first 1.54-1.64) |
+| `numactl --interleave=all` | 0.344 | 0.528 | 0.903 |
+| process on node 0 (`taskset -c 0-15`; the library left it alone) | | | 0.993, steady |
+
+Not kept: no difference. The "engine" row above was fast because a process-wide interleave policy also stops NUMA
+balancing for the process (no hinting faults, no page or thread migration); `mbind` on the library's own buffers
+leaves the process policy at default, and the balancing still moved 0.4-1 M pages of the matrix during the calls.
+`numactl --interleave=all` around the process, or the process confined to one domain, stays the advice.
 
 ## Count phase, second round (level ranges, per-group sums, two clusterings)
 
