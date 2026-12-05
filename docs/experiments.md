@@ -221,6 +221,31 @@ copy per block (from its own start to its end; the block waits for the slowest).
 | The same for pass 0's per-thread counts (`cnt`, one count per gene and thread, bumped by every value; K562 34 KB per thread): pages of their own | same bytes (Fat at 1, 3, 4 threads; tests). Rome, 3 rounds alternated with the row above: pass 0 at 2 threads across 0.595-0.623 → 0.570-0.572 s, 4 across 0.307-0.320 → 0.291-0.301 s, 6 over two L3s 0.215-0.217 → 0.205-0.206 s (one noisy run aside); copy and count unchanged | kept | the same prefetcher crossing, smaller: pass 0 is a fifth of the copy, and its counts stay in L1 more |
 | Zen 4 dev node across two L3s (job CPUs 15 and 16 in one, 23 in the other), K562 OVR, 3 rounds alternated, 3fc284f → spare line → pages | 2 threads ({15},{23}): copy 2.28-2.39 → 1.92-2.14 → 1.61 s, total 3.63-3.74 → 2.95-2.96 s (−20 %); 4 threads ({15},{16},{23},{23}: the job had one CPU in the second L3, so two threads shared it) 1.96-1.99 → 1.87-1.93 → 1.78 s | kept | Zen 4 had the larger loss and gains most: across two L3s the two threads now copy faster than they did in one (1.76 s) |
 
+## Memory placement on two NUMA domains (Rome)
+
+Rome whole node (EPYC 7502, NUMA 0 = CPUs 0-15, NUMA 1 = 16-31, `numa_balancing` 1), K562 vs the rest, engine only,
+6 calls in one process. Job 54796128 (`job_numa.sh`): thread binding against memory interleaving; job 54799927
+(`job_numa2.sh`, `numa2.py`): which memory, placed with `set_mempolicy` around the load ("input": the matrix loaded
+interleaved, the rest first touch; "engine": the matrix first touch, all later allocations interleaved, which are the
+engine's buffers and the output arrays) or `numactl --interleave=all` ("all"). Median of 6 (first call).
+
+| Placement | 32 threads | 16 threads | 8 threads |
+|---|---|---|---|
+| default (first touch) | 0.385 (0.607); 54796128: 0.535 | 0.772 (0.827); 0.694 | 0.956 (1.485); 1.274, single calls 0.93-1.65 |
+| OMP_PROC_BIND close / spread, no interleave (54796128) | 0.522 / 0.550 | 0.633 / 0.745 | 1.104 (steady) / 1.268 |
+| input interleaved | 0.343 (0.420) | 0.548-0.562, calls 0.51-0.75 | 1.09-1.10, calls 0.95-1.95 |
+| engine allocations interleaved, the matrix on one domain | 0.466 (0.484) | 0.561-0.570 (0.60) | 0.939-0.942 (0.97) |
+| all interleaved, threads free / spread | 0.343 / 0.343 (0.410 / 0.344) | 0.509 / 0.507 | 0.915 / 0.913 |
+
+All interleaved is the fastest and the steadiest everywhere (1.1-1.6x the default's median, 1.5-1.6x its first
+call); binding adds nothing to it. At 32 threads the matrix's placement decides (one domain: 0.466 s); at 8-16 the
+engine's own memory does, mostly on the first calls. Input interleaved alone is noisy: NUMA balancing migrates
+the pages once the policy is back to default (an explicit interleave policy is not migrated). The default speeds
+up over calls as the balancing moves the matrix's pages (16 threads: N0 0 -> 0.78 M pages). Not in the library:
+`numactl --interleave=all` around the process gives the best row; it is the caller's choice (a process whose CPUs
+sit in one domain would only make half its memory remote). The library could interleave its own buffers when its
+threads span domains (the "engine" row: first call 20-34 % faster at 8-16 threads) if callers should not have to.
+
 ## Count phase, second round (level ranges, per-group sums, two clusterings)
 
 After the first round the count phase of an MSP round (Fat both clusterings, globals and locals, one call) was still

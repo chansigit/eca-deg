@@ -24,6 +24,14 @@ res.table(top_n=50, names=var_names)                             # long table, g
   `log2((expm1(mean1) + 1e-9) / (expm1(mean2) + 1e-9))` of the level means; `pct1`/`pct2` count nonzero cells.
 - Results do not depend on the number of threads or on the CPU.
 
+Speed notes for callers (measured in docs/experiments.md):
+
+- A process whose threads span two or more NUMA domains (a whole two-socket or multi-domain node) runs fastest and
+  steadiest under `numactl --interleave=all`: the matrix and the engine's buffers on every domain (Rome, 32
+  threads: 0.385 -> 0.343 s; 8 threads: first call 1.49 -> 0.93 s).
+- On Linux kernels before 4.6 numpy does not ask for huge pages; `NUMPY_MADVISE_HUGEPAGE=1` makes a full table of
+  1 GB about 30 % cheaper, counting its release (numpy leaves it off there because compaction was slow on them).
+
 More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept or dropped, and why.
 
 ## Install
