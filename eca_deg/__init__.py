@@ -25,7 +25,33 @@ def _addr(a):
 
 
 def _matrix(X):
-    """The engine's view of X: CSR (sorted indices) or row-major dense, float32/float64. Copies only what must change."""
+    """The engine's view of X: CSR (sorted indices) or row-major dense, float32/float64. Copies only what must change.
+    A cupyx CSR matrix stays on its GPU (only indptr comes to the host)."""
+    if type(X).__module__.startswith("cupyx."):  # cupyx.scipy.sparse
+        import cupy as cp
+
+        if X.format != "csr":
+            X = X.tocsr()
+        data, indices = X.data, X.indices
+        if data.dtype not in (cp.float32, cp.float64):
+            data = data.astype(cp.float32)
+        if indices.dtype not in (cp.int32, cp.int64):
+            indices = indices.astype(cp.int64)
+        data, indices = cp.ascontiguousarray(data), cp.ascontiguousarray(indices)
+        indptr = np.ascontiguousarray(X.indptr.get(), dtype=np.int64)
+        n, g = X.shape
+        return dict(
+            n_rows=n,
+            n_cols=g,
+            dense=False,
+            f64=data.dtype == cp.float64,
+            idx64=indices.dtype == cp.int64,
+            data=data.data.ptr,
+            indices=indices.data.ptr,
+            indptr=_addr(indptr),
+            ld=0,
+            on_device=True,
+        ), (data, indices, indptr)
     if hasattr(X, "format") and hasattr(X, "tocsr"):  # scipy.sparse
         if X.format != "csr":
             X = X.tocsr()
@@ -125,6 +151,7 @@ def wilcoxon(
     block_entries: values copied per pass (2 bytes each); default 256 per row, between 2^24 and 2^27. Results do not
        depend on it.
     device: "cpu", or "gpu" for the CUDA engine (the same bytes; needs eca_deg/_gpu.so, built with ECA_DEG_CUDA=1).
+       With "gpu", X may also be a cupyx.scipy.sparse CSR matrix: it is read where it is, on the GPU.
     """
     if device not in ("cpu", "gpu"):
         raise ValueError('device must be "cpu" or "gpu"')
@@ -135,6 +162,8 @@ def wilcoxon(
             raise RuntimeError("eca-deg was built without its GPU engine (build with ECA_DEG_CUDA=1)")
         gpu_lib = os.fsencode(gpu_lib)
     mat, keep = _matrix(X)
+    if mat.get("on_device") and device != "gpu":
+        raise ValueError('X is on the GPU: use device="gpu"')
     codes = np.asarray(codes)
     many = codes.ndim == 2
     cols = codes if many else codes.reshape(-1, 1)

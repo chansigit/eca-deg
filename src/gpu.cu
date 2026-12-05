@@ -260,6 +260,45 @@ __global__ void __launch_bounds__(NT) count_kernel(const u32* packed, const i64*
     }
 }
 
+// A CSR matrix already on the device, packed there: a warp per included row (row p of the group order to
+// out[roff[p]...]), the host packing's branch-free level and its checks raised as flag[0]; flag[1] the highest level.
+template <class V, class I>
+__global__ void __launch_bounds__(NT) pack_kernel(const V* data, const I* idx, const i64* ptr, const i64* perm,
+                                                  const i64* roff, i64 N, i64 ng, double lpu, u32* out, int* flag) {
+    const i64 p = static_cast<i64>(blockIdx.x) * NW + threadIdx.x / 32;
+    if (p >= N) return;  // the whole warp
+    const int lane = threadIdx.x & 31;
+    const i64 a = ptr[perm[p]], n = ptr[perm[p] + 1] - a;
+    u32* o = out + roff[p];
+    constexpr double LIM = MAX_LEVEL + 2.0;
+    int bad = 0, m = 0;
+    for (i64 q = lane; q < n; q += 32) {
+        const double xd = static_cast<double>(data[a + q]);
+        double v = xd * lpu + 0.5;
+        v = v < LIM ? v : LIM;
+        const double lo = xd != 0.0 ? 1.0 : 0.0;
+        v = v > lo ? v : lo;
+        const int l = static_cast<int>(v);
+        m = l > m ? l : m;
+        const i64 j = static_cast<i64>(idx[a + q]);
+        bad |= (xd < 0.0) | (j < 0) | (j >= ng) | (q > 0 && j <= static_cast<i64>(idx[a + q - 1]));
+        o[q] = static_cast<u32>(j) << 16 | static_cast<u32>(l);
+    }
+    bad |= m > MAX_LEVEL;
+    for (int s = 16; s; s >>= 1) m = max(m, __shfl_down_sync(0xffffffffu, m, s));
+    bad = __any_sync(0xffffffffu, bad);
+    if (lane == 0) {
+        if (bad) atomicOr(flag, 1);
+        atomicMax(flag + 1, m);
+    }
+}
+template <class V, class I>
+void launch_pack(const void* data, const void* idx, const i64* ptr, const i64* perm, const i64* roff, i64 N, i64 ng,
+                 double lpu, u32* out, int* flag) {
+    pack_kernel<V, I><<<static_cast<int>((N + NW - 1) / NW), NT>>>(static_cast<const V*>(data), static_cast<const I*>(idx),
+                                                                   ptr, perm, roff, N, ng, lpu, out, flag);
+}
+
 // Per gene: each group's start in the gene's segment (in place of its count) and the gene's total.
 __global__ void colscan_kernel(int* cnt, int G, int ng, i64* total) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -498,6 +537,33 @@ void touch(void* p, i64 bytes, int nthr) {
 std::mutex one_call;              // one call at a time: the pinned buffers are shared
 HBuf* const pinned = new HBuf[2];  // kept for the process (never freed: the runtime may be gone at exit)
 
+// The CPU's error for a bad matrix (host memory): every row's structure first, then every value's level.
+int name_error(const Matrix& M, const std::vector<i64>& perm, i64 ng, double lpu) {
+    const float* f32 = static_cast<const float*>(M.data);
+    const double* f64 = static_cast<const double*>(M.data);
+    const int32_t* i32 = static_cast<const int32_t*>(M.indices);
+    const int64_t* ix64 = static_cast<const int64_t*>(M.indices);
+    auto val_at = [&](i64 q) { return M.f64 ? f64[q] : static_cast<double>(f32[q]); };
+    auto idx_at = [&](i64 q) { return M.idx64 ? ix64[q] : static_cast<i64>(i32[q]); };
+    int e = 0;
+    if (!M.dense)
+        for (const i64 r : perm) {  // unsorted first, then the ends' range
+            const i64 a = M.indptr[r], n = M.indptr[r + 1] - a;
+            int bad = 0;
+            for (i64 q = 1; q < n; ++q) bad |= idx_at(a + q) <= idx_at(a + q - 1);
+            if (bad) e |= E_UNSORTED;
+            else if (n > 0 && (idx_at(a) < 0 || idx_at(a + n - 1) >= ng)) e |= E_INDEX;
+        }
+    if (e) return e;
+    for (const i64 r : perm) {
+        if (M.dense)
+            for (i64 j = 0; j < ng; ++j) level_of(val_at(r * M.ld + j), lpu, e);
+        else
+            for (i64 q = M.indptr[r]; q < M.indptr[r + 1]; ++q) level_of(val_at(q), lpu, e);
+    }
+    return e ? e : E_RANGE;  // E_RANGE: v + 0.5 rounded up to 2^16 at the very edge (as on the CPU)
+}
+
 int run(const Matrix& M, const Tests& T, const Out& O) {
     const double t0 = now();
     const i64 R = M.n_rows, ng = M.n_cols;
@@ -522,16 +588,6 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     const int32_t* i32 = static_cast<const int32_t*>(M.indices);
     const int64_t* ix64 = static_cast<const int64_t*>(M.indices);
     auto val_at = [&](i64 q) { return M.f64 ? f64[q] : static_cast<double>(f32[q]); };
-    auto idx_at = [&](i64 q) { return M.idx64 ? ix64[q] : static_cast<i64>(i32[q]); };
-    // a sparse row's checks as on the CPU: unsorted first, then the ends' range
-    auto row_bad = [&](i64 r) {
-        const i64 a = M.indptr[r], n = M.indptr[r + 1] - a;
-        int bad = 0;
-        for (i64 q = 1; q < n; ++q) bad |= idx_at(a + q) <= idx_at(a + q - 1);
-        if (bad) return static_cast<int>(E_UNSORTED);
-        if (n > 0 && (idx_at(a) < 0 || idx_at(a + n - 1) >= ng)) return static_cast<int>(E_INDEX);
-        return 0;
-    };
     // stored values per row (dense: the nonzero ones)
     std::vector<i64> roff(N + 1, 0);
     if (M.dense) {
@@ -588,7 +644,29 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     int err = 0, maxl = 0;
     const double lpu = T.levels_per_unit;
     double pack_s = 0;
-    for (i64 p0 = 0, c = 0; p0 < N; ++c) {
+    if (M.on_device) {  // the caller's CSR on this device: packed there, then counted
+        if (M.dense) throw std::invalid_argument("a matrix on the GPU must be CSR");
+        ck(cudaDeviceSynchronize(), "synchronize");  // the caller's work on its arrays
+        DBuf<i64> dperm, droff, dptr;
+        DBuf<int> dflag;
+        upload(dperm, perm.data(), N, "upload");
+        upload(droff, roff.data(), N + 1, "upload");
+        upload(dptr, M.indptr, R + 1, "upload");
+        upload(dflag, std::vector<int>(2, 0).data(), 2, "upload");
+        auto go = M.f64 ? (M.idx64 ? launch_pack<double, int64_t> : launch_pack<double, int32_t>)
+                        : (M.idx64 ? launch_pack<float, int64_t> : launch_pack<float, int32_t>);
+        if (N > 0) go(M.data, M.indices, dptr.p, dperm.p, droff.p, N, ng, lpu, dpacked.p, dflag.p);
+        ck(cudaGetLastError(), "pack");
+        int fl[2];
+        ck(cudaMemcpy(fl, dflag.p, sizeof fl, cudaMemcpyDeviceToHost), "flags");
+        err = fl[0];
+        maxl = fl[1];
+        if (!err && nnz > 0)
+            count_kernel<<<static_cast<int>((nnz + TILE - 1) / TILE), NT>>>(dpacked.p, dgentry.p, G, 0, nnz,
+                                                                           static_cast<int>(ng), dcnt.p);
+        ck(cudaGetLastError(), "count");
+    }
+    for (i64 p0 = 0, c = 0; !M.on_device && p0 < N; ++c) {
         const i64 p1 = std::upper_bound(roff.begin() + p0 + 1, roff.end(), roff[p0] + CH) - roff.begin() - 1;
         const int b = static_cast<int>(c & 1);
         if (c >= 2) ck(cudaEventSynchronize(fr.e[b]), "synchronize");
@@ -627,20 +705,18 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         }
         p0 = p1;
     }
-    if (err) {  // the CPU's error: every row's structure first, then every value's level
+    if (err) {
         ck(cudaDeviceSynchronize(), "synchronize");
-        int e = 0;
-        if (!M.dense)
-            for (i64 p = 0; p < N; ++p) e |= row_bad(perm[p]);
-        if (e) return e;
-        for (i64 p = 0; p < N; ++p) {
-            const i64 r = perm[p];
-            if (M.dense)
-                for (i64 j = 0; j < ng; ++j) level_of(val_at(r * M.ld + j), lpu, e);
-            else
-                for (i64 q = M.indptr[r]; q < M.indptr[r + 1]; ++q) level_of(val_at(q), lpu, e);
-        }
-        return e ? e : E_RANGE;  // E_RANGE: v + 0.5 rounded up to 2^16 at the very edge (as on the CPU)
+        if (!M.on_device) return name_error(M, perm, ng, lpu);
+        const i64 n = M.indptr[R], vs = M.f64 ? 8 : 4, is = M.idx64 ? 8 : 4;  // a copy to name it
+        std::vector<char> hd(n * vs + 1), hi(n * is + 1);
+        ck(cudaMemcpy(hd.data(), M.data, n * vs, cudaMemcpyDeviceToHost), "copy the matrix");
+        ck(cudaMemcpy(hi.data(), M.indices, n * is, cudaMemcpyDeviceToHost), "copy the matrix");
+        Matrix H = M;
+        H.data = hd.data();
+        H.indices = hi.data();
+        H.on_device = false;
+        return name_error(H, perm, ng, lpu);
     }
     mark();
     dtotal.alloc(ng + 1, "gene totals");

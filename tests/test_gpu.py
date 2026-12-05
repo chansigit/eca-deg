@@ -107,3 +107,28 @@ def test_errors_as_on_the_cpu():
     X.indices[-1] = 5
     with pytest.raises(ValueError, match="out of range"):
         eca_deg.wilcoxon(X, codes, device="gpu")
+
+
+def test_matrix_on_the_gpu():
+    cp = pytest.importorskip("cupy")
+    cpsp = pytest.importorskip("cupyx.scipy.sparse")
+    dense, codes = data()
+    X = sp.csr_matrix(dense)
+    want = outputs(eca_deg.wilcoxon(X, codes, COMPARISONS, n_threads=3))
+    for dt in (np.float32, np.float64):
+        D = cpsp.csr_matrix(X.astype(dt))
+        assert outputs(eca_deg.wilcoxon(D, codes, COMPARISONS, n_threads=3, device="gpu")) == want
+    with pytest.raises(ValueError, match="use device"):
+        eca_deg.wilcoxon(cpsp.csr_matrix(X), codes)
+    codes = np.array([0, 1, 0, 1])
+    base = np.array([[1, 2], [3, 0], [0, 4], [5, 6]], np.float32)
+    for bad, match in ((-1.0, "non-negative"), (np.nan, "non-negative"), (700.0, "too large")):
+        X = sp.csr_matrix(base)
+        X.data[3] = bad
+        with pytest.raises(ValueError, match=match):
+            eca_deg.wilcoxon(cpsp.csr_matrix(X), codes, device="gpu")
+    X = sp.csr_matrix(base)
+    X.indices[:2] = X.indices[1::-1]
+    D = cpsp.csr_matrix((cp.asarray(X.data), cp.asarray(X.indices), cp.asarray(X.indptr)), shape=X.shape)
+    with pytest.raises(ValueError, match="sorted"):
+        eca_deg.wilcoxon(D, codes, device="gpu")
