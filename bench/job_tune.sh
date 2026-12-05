@@ -6,11 +6,10 @@
 #SBATCH -p normal
 #SBATCH -t 01:30:00
 #SBATCH --mem=32G
-#SBATCH -o /scratch/groups/lei/chensj16/eca/runs/deg-dev-20261203/jobs/%j.out
 set -u
-R=/scratch/groups/lei/chensj16/eca/runs/deg-dev-20261203
+R=${R:?run directory: the data (k562/, fat/), venv/, jobs/, results}
 SNAP=${SNAP:?frozen copy of eca-deg}
-BUILD=/scratch/groups/lei/chensj16/eca/runs/eca-harmony-20261203/wheels/python312-trixie-build.sif
+BUILD=${BUILD:?python:3.12 build image (.sif)}
 ALL=$(nproc)
 echo "eca-deg $SNAP"; echo "host $(hostname) job $SLURM_JOB_ID cpus $ALL $(lscpu | grep 'Model name' | sed 's/  */ /g')"
 PY="apptainer exec --cleanenv --env ECA_DEG_SRC=$SNAP --bind /scratch,/home $BUILD $R/venv/bin/python"

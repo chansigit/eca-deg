@@ -1,12 +1,11 @@
 """Fat round-2 buffers as plain npy (CSR parts, codes and comparisons of r1.0 and r2.0) for engine-only runs."""
-import json, numpy as np
+import json, os, numpy as np
 import ecarsi.stages.common as C
 from msp.integrate.deg import MIN_DE_GROUP_SIZE
-REF = dict(path="/scratch/groups/lei/chensj16/eca/pool/requests/Fat-ts-20261028-78e44cf194443932282c.compute-round-54532d8e11b126d8/f7ee501db2e24e2dad619d2a8b76963c/outputs/prepared.json",
-           sha256="07d46d54a7ccd3bab4e74f806069215ea5d61c48b445502b6d2ae2d7371b7260")
+REF = dict(path=os.environ["FAT_REF"], sha256=os.environ["FAT_REF_SHA256"])  # an MSP round's prepared.json
 bundle, plan, loaded = C._deg_buffers(REF)
 X = loaded.X
-out = "/scratch/groups/lei/chensj16/eca/runs/deg-dev-20261203/fat"
+out = os.environ["FAT_OUT"]
 for name in ("data", "indices", "indptr"):
     np.save(f"{out}/{name}.npy", np.asarray(getattr(X, name)))
 meta = {"shape": list(X.shape), "var_names": list(map(str, loaded.var_names)), "keys": []}

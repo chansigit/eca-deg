@@ -26,6 +26,15 @@ res.table(top_n=50, names=var_names)                             # long table, g
 
 More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept or dropped, and why.
 
+## Install
+
+```bash
+pip install eca-deg -f https://github.com/chansigit/eca-deg/releases/expanded_assets/v0.1.0
+```
+
+The release has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9
+to 3.13. Elsewhere build from source (below). `tools/build-wheels.sh` builds the release wheels.
+
 ## Build
 
 The engine (`src/engine.cpp`) is compiled five times (baseline x86-64, AVX2, Zen 2, AVX-512, Zen 4);

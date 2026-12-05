@@ -1,10 +1,9 @@
 """Feasibility: one-vs-rest rank sums by counting quantized levels (0.01 steps) instead of sorting, on the TS-clean Fat
 round-2 buffers (79,952 cells, 242M stored values); one thread. Compared with the exact sort-based _rank_sums."""
-import time, numpy as np, numba, scipy.sparse as sp
+import os, time, numpy as np, numba, scipy.sparse as sp
 import msp.integrate.deg as D, ecarsi.stages.common as C
 from msp.deg_logging import _rank_sums
-REF = dict(path="/scratch/groups/lei/chensj16/eca/pool/requests/Fat-ts-20261028-78e44cf194443932282c.compute-round-54532d8e11b126d8/f7ee501db2e24e2dad619d2a8b76963c/outputs/prepared.json",
-           sha256="07d46d54a7ccd3bab4e74f806069215ea5d61c48b445502b6d2ae2d7371b7260")
+REF = dict(path=os.environ["FAT_REF"], sha256=os.environ["FAT_REF_SHA256"])  # an MSP round's prepared.json
 numba.set_num_threads(1)
 bundle, plan, ad = C._deg_buffers(REF)
 n, G = ad.shape

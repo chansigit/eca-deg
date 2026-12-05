@@ -9,11 +9,10 @@
 #SBATCH -p normal
 #SBATCH -t 04:00:00
 #SBATCH --mem=64G
-#SBATCH -o /scratch/groups/lei/chensj16/eca/runs/deg-dev-20261203/jobs/%j.out
 set -u
-R=/scratch/groups/lei/chensj16/eca/runs/deg-dev-20261203
+R=${R:?run directory: the data (k562/, fat/), venv/, jobs/, results}
 SNAP=${SNAP:?frozen copy of eca-deg: eca_deg/ with its built module, tests/}
-BUILD=/scratch/groups/lei/chensj16/eca/runs/eca-harmony-20261203/wheels/python312-trixie-build.sif
+BUILD=${BUILD:?python:3.12 build image (.sif)}
 TOOLS=${1:-ecadeg illico scanpy}; FMTS=${2:-csr}
 ALL=$(nproc)
 echo "eca-deg $SNAP"; echo "host $(hostname) job $SLURM_JOB_ID cpus $ALL $(lscpu | grep 'Model name' | sed 's/  */ /g')"
@@ -26,7 +25,7 @@ run() {  # tool script args...
   case $tool in
     ecadeg) cmd="apptainer exec --cleanenv --env ECA_DEG_SRC=$SNAP --env ECA_DEG_ARCH=${ARCH:-} --bind /scratch,/home $BUILD $R/venv/bin/python" ;;
     illico|scanpy) cmd="apptainer exec --cleanenv --bind /scratch,/home $R/py313.sif $R/cmp313/bin/python" ;;
-    current) cmd="bash /home/groups/lei/chensj16/eca/src/eca-rsi/ops/run.sh compute" ;;
+    current) cmd="bash ${ECA_RSI:?eca-rsi checkout}/ops/run.sh compute" ;;
   esac
   timeout 2400 $cmd "$@" 2>>$R/jobs/$SLURM_JOB_ID.err | tee -a $OUT
 }
