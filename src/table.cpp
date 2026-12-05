@@ -85,7 +85,8 @@ void table(const TableIn& in, const TableOut& out) {
     const double dm = static_cast<double>(m);
 #pragma omp parallel num_threads(in.n_threads > 0 ? in.n_threads : 1)
     {
-        std::vector<int32_t> order(m), ga(m), it(m), pos(m), be(m);
+        // order: one slot more, for the unconditional store after the last negative z (the positives behind it)
+        std::vector<int32_t> order(m + 1), ga(m), it(m), pos(m), be(m);
         std::vector<uint64_t> ka(m), kt(m);
         std::vector<double> zt(TB * m), q(m), pb(m);
         const bool wide = k * 8 > m;  // most genes go out: the tile's means and counts contiguous too

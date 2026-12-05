@@ -342,5 +342,10 @@ every cell. Import: eca-deg 0.9-1.2 s, illico 2.8 s (7.3 s on first use), scanpy
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the
   extension; tests ran the old module. `depends=["src/engine.cpp", "src/eca_deg.hpp"]` fixed it.
+- The z order read-off (9f31ba1, after 0.1.0) stored one slot past `order` when a full table's last negative z
+  came before larger positive \|z\|: harmless where malloc left slack, `free(): invalid pointer` at m = 50.
+  The slot is never read; `order` has m + 1. Found by the cross-build test once it compared full tables;
+  the suite now also passes a `-D_GLIBCXX_ASSERTIONS` build (`ECA_DEG_DEBUG=-D_GLIBCXX_ASSERTIONS`), which
+  aborts on the old code.
 - libm's `erfc` and scipy's differ by about 1e-13 relative; table p-values are tested with `rtol=1e-12`.
 - scanpy 1.13 (`wilcoxon_illico`) needs Python ≥ 3.13; the comparison environment is a separate 3.13 image.

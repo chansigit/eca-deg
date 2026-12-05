@@ -3,6 +3,7 @@
 import os
 
 import numpy as np
+import pandas as pd
 import pytest
 import scipy.sparse as sp
 from scipy.stats import mannwhitneyu, rankdata
@@ -265,7 +266,9 @@ def test_every_cpu_variant_gives_the_same_bytes():
     for name in names:
         os.environ["ECA_DEG_ARCH"] = name
         try:
-            got[name] = outputs(eca_deg.wilcoxon(X, codes, COMPARISONS, n_threads=4))
+            res = eca_deg.wilcoxon(X, codes, COMPARISONS, n_threads=4)
+            tab = res.table(full=True)  # m = 50: the store past the end hit malloc's next chunk header
+            got[name] = outputs(res) + pd.util.hash_pandas_object(tab).to_numpy().tobytes()
         finally:
             del os.environ["ECA_DEG_ARCH"]
     assert len(set(got.values())) == 1, sorted(got)
