@@ -6,6 +6,8 @@ decimals. Ranks then come from counting levels, not from sorting; the test is ot
 approximation of the Mann-Whitney U (tie-corrected by default, no continuity correction).
 """
 
+import math
+import operator
 import os
 
 import numpy as np
@@ -24,6 +26,26 @@ def _addr(a):
     return 0 if a is None else a.__array_interface__["data"][0]
 
 
+def _float(a):
+    """float32 or float64 in native byte order (a float64 stays float64); other real types become float32."""
+    if a.dtype.kind == "c":
+        raise ValueError("X must be real")
+    if a.dtype.kind == "f" and a.dtype.itemsize == 8:
+        return a.astype("=f8", copy=False)
+    return a.astype("=f4", copy=False)
+
+
+def _csr_check(n, indptr, n_data, n_indices):
+    """indptr must be a CSR's row pointer for n rows over n_data values: the engines read the rows' ranges as given."""
+    if (
+        indptr.shape != (n + 1,)
+        or indptr[0] != 0
+        or indptr[-1] > min(n_data, n_indices)
+        or (n > 0 and np.any(indptr[1:] < indptr[:-1]))
+    ):
+        raise ValueError("X is not a valid CSR matrix (indptr)")
+
+
 def _matrix(X):
     """The engine's view of X: CSR (sorted indices) or row-major dense, float32/float64. Copies only what must change.
     A cupyx CSR matrix stays on its GPU (only indptr comes to the host)."""
@@ -33,13 +55,17 @@ def _matrix(X):
         if X.format != "csr":
             X = X.tocsr()
         data, indices = X.data, X.indices
-        if data.dtype not in (cp.float32, cp.float64):
-            data = data.astype(cp.float32)
-        if indices.dtype not in (cp.int32, cp.int64):
-            indices = indices.astype(cp.int64)
-        data, indices = cp.ascontiguousarray(data), cp.ascontiguousarray(indices)
-        indptr = np.ascontiguousarray(X.indptr.get(), dtype=np.int64)
+        if data.device.id != indices.device.id or data.device.id != X.indptr.device.id:
+            raise ValueError("the parts of X are on different GPUs")
+        with data.device:
+            if data.dtype not in (cp.float32, cp.float64):
+                data = data.astype(cp.float32)
+            if indices.dtype not in (cp.int32, cp.int64):
+                indices = indices.astype(cp.int64)
+            data, indices = cp.ascontiguousarray(data), cp.ascontiguousarray(indices)
+            indptr = np.ascontiguousarray(X.indptr.get(), dtype=np.int64)
         n, g = X.shape
+        _csr_check(n, indptr, data.size, indices.size)
         return dict(
             n_rows=n,
             n_cols=g,
@@ -55,14 +81,13 @@ def _matrix(X):
     if hasattr(X, "format") and hasattr(X, "tocsr"):  # scipy.sparse
         if X.format != "csr":
             X = X.tocsr()
-        data, indices = X.data, X.indices
-        if data.dtype not in (np.float32, np.float64):
-            data = data.astype(np.float32)
+        data, indices = _float(X.data), X.indices
         if indices.dtype not in (np.int32, np.int64):
             indices = indices.astype(np.int64)
         data, indices = np.ascontiguousarray(data), np.ascontiguousarray(indices)
         indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
         n, g = X.shape
+        _csr_check(n, indptr, data.size, indices.size)
         keep = (data, indices, indptr)
         return dict(
             n_rows=n,
@@ -78,9 +103,9 @@ def _matrix(X):
     X = np.asarray(X)
     if X.ndim != 2:
         raise ValueError("X must be 2-D (cells x genes)")
-    if X.dtype not in (np.float32, np.float64):
-        X = X.astype(np.float32)
-    if X.shape[1] > 0 and X.strides[1] != X.itemsize or X.strides[0] < 0:
+    X = _float(X)
+    # rows of whole elements at a non-negative stride, the elements of a row adjacent; else a copy
+    if X.shape[1] > 0 and X.strides[1] != X.itemsize or X.strides[0] < 0 or X.strides[0] % X.itemsize:
         X = np.ascontiguousarray(X)
     ld = X.strides[0] // X.itemsize if X.shape[0] > 1 else X.shape[1]
     n, g = X.shape
@@ -99,8 +124,8 @@ def _matrix(X):
 
 def _as_set(ref):
     if isinstance(ref, (int, np.integer)):
-        return (int(ref),)
-    return tuple(sorted({int(r) for r in ref}))
+        return (operator.index(ref),)
+    return tuple(sorted({operator.index(r) for r in ref}))  # 0.9 is no group (int() would make it 0)
 
 
 def _joint(cols):
@@ -172,9 +197,18 @@ def wilcoxon(
         raise ValueError(f"codes must have one entry (or row) per row of X ({mat['n_rows']})")
     if cols.size and cols.dtype.kind not in "iu":
         raise ValueError("codes must be integers")
-    if cols.size and cols.min() < -1:
-        raise ValueError("codes must be >= -1")
+    if cols.size and (cols.min() < -1 or cols.max() >= 2**31 - 1):
+        raise ValueError("codes must be >= -1 and below 2^31 - 1")
+    if cols.dtype.kind == "u":  # -1 below needs a signed type
+        cols = cols.astype(np.int64)
     K = cols.shape[1]
+    if K == 0:
+        raise ValueError("codes has no grouping (no column)")
+    lpu = float(levels_per_unit)
+    if not (math.isfinite(lpu) and lpu > 0):
+        raise ValueError("levels_per_unit must be a positive number")
+    if mat["n_rows"] >= 2**30 or mat["n_cols"] >= 2**31:
+        raise ValueError("X may have fewer than 2^30 rows and 2^31 columns")
     if not many:
         comparisons = [comparisons]
     elif comparisons is None:
@@ -199,7 +233,7 @@ def wilcoxon(
         sel = order[bounds[0] :]
         grp = jk[sel]
         start = np.flatnonzero(np.r_[sel.size > 0, (grp[1:] != grp[:-1]) | (np.diff(sel) != 1)])
-        end = np.r_[start[1:], sel.size]
+        end = np.r_[start[1:], sel.size][: start.size]  # none for a grouping of only -1
         runs.append(np.stack([sel[start], sel[end - 1] + 1], axis=1).ravel())
         n_runs.append(np.bincount(grp[start], minlength=nk)[present])
         gr_ptr.append(gr_ptr[-1] + present.size)
@@ -210,7 +244,7 @@ def wilcoxon(
         spans.append((len(target), len(target) + len(comps), comps))
         sets = {}
         for i, (g, ref) in enumerate(comps):
-            g = int(g)
+            g = operator.index(g)
             if not 0 <= g < nk or sizes[g] == 0:
                 raise ValueError(f"{where} {i}: group {g} has no cells")
             ci = len(target)
@@ -266,6 +300,8 @@ def wilcoxon(
         n_threads = _cpus()
     if block_entries is None:  # long runs per row and pass; the copy buffer stays at 32-256 MB
         block_entries = min(max(256 * mat["n_rows"], 1 << 24), 1 << 27)
+    if not 1 <= block_entries <= 2**31:  # positions within a block are 32-bit
+        raise ValueError("block_entries must be between 1 and 2^31")
     args = dict(
         mat,
         codes=_addr(jcodes),
@@ -274,7 +310,7 @@ def wilcoxon(
         n_clusters=gr_ptr[-1],
         n_groupings=K,
         tie_correct=bool(tie_correct),
-        levels_per_unit=float(levels_per_unit),
+        levels_per_unit=lpu,
         n_threads=int(n_threads),
         block_entries=int(block_entries),
         profile=bool(os.environ.get("ECA_DEG_PROFILE")),
@@ -287,26 +323,16 @@ def wilcoxon(
     args.update({name: _addr(a) for name, a in arr.items()})
     args.update({name: _addr(a) for name, a in out.items()})
     if C and ng and joint.shape[0]:
-        run_engine(args, gpu_lib)
+        if mat.get("on_device"):  # on the GPU that holds X
+            with keep[0].device:
+                run_engine(args, gpu_lib)
+        else:
+            run_engine(args, gpu_lib)
     del keep
     n1, n2 = np.asarray(n1, np.int64), np.asarray(n2, np.int64)
     res = [Result(comps, n1[a:b], n2[a:b], levels_per_unit, **{n: x[:, a:b] for n, x in out.items()})
            for a, b, comps in spans]
     return res if many else res[0]
-
-
-def _bh(p):
-    """Benjamini-Hochberg within each row."""
-    m = p.shape[1]
-    if m == 0:
-        return p.copy()
-    order = np.argsort(p, axis=1, kind="stable")
-    adj = np.take_along_axis(p, order, axis=1) * (m / np.arange(1, m + 1))
-    adj = np.minimum.accumulate(adj[:, ::-1], axis=1)[:, ::-1]
-    np.minimum(adj, 1.0, out=adj)
-    out = np.empty_like(adj)
-    np.put_along_axis(out, order, adj, axis=1)
-    return out
 
 
 class Result:
@@ -322,6 +348,7 @@ class Result:
             levels_per_unit,
         )
         self._z, self._nz1, self._nz2, self._m1, self._m2 = z, nz1, nz2, mean1, mean2
+        self._every = None
 
     @property
     def z(self):
@@ -343,33 +370,38 @@ class Result:
     def mean2(self):
         return self._m2.T
 
+    # logfc, pvals and pvals_adj come from the table's code (one call for all genes, kept): the same bytes as table()
+
+    def _all_genes(self):
+        if self._every is None:
+            cols, gene, _, _ = self._make(self._z.shape[0], None, rows=False)
+            order = gene.astype(np.intp)
+            self._every = {}
+            for name in ("logfc", "p", "padj"):
+                a = np.empty_like(cols[name])
+                np.put_along_axis(a, order, cols[name], axis=1)
+                self._every[name] = a
+        return self._every
+
     @property
     def logfc(self):
         """log2 fold change of the means after expm1 (scanpy's definition for log1p data)."""
-        a = np.expm1(self._m1.T.astype(np.float64))
-        b = np.expm1(self._m2.T.astype(np.float64))
-        return np.log2((a + 1e-9) / (b + 1e-9))
+        return self._all_genes()["logfc"]
 
     @property
     def pvals(self):
-        from scipy.special import erfc
-
-        return erfc(np.abs(self.z) / np.sqrt(2.0))
+        return self._all_genes()["p"]
 
     @property
     def pvals_adj(self):
-        return _bh(self.pvals)
+        """Benjamini-Hochberg over all genes of each comparison."""
+        return self._all_genes()["padj"]
 
-    def table(self, top_n=50, full=False, names=None, n_threads=None):
-        """Long table: per comparison its genes by z, highest first (ties by gene index); top_n rows, or all.
-        pval_adj is Benjamini-Hochberg over all genes of the comparison. With names, the gene column is categorical
-        (its categories the names; plain strings when names repeat)."""
-        import pandas as pd
-
+    def _make(self, k, n_threads, rows=True):
         G, C = self._z.shape
-        k = G if full else min(int(top_n), G)
         cols = {name: np.empty((C, k)) for name in ("oz", "p", "padj", "logfc", "pct1", "pct2")}
-        gene, comp, rank = (np.empty((C, k), np.int32) for _ in range(3))
+        gene = np.empty((C, k), np.int32)
+        comp, rank = (np.empty((C, k), np.int32) for _ in range(2)) if rows else (None, None)
         n1 = np.ascontiguousarray(self.n1, np.int64)
         n2 = np.ascontiguousarray(self.n2, np.int64)
         ld = self._z.strides[0] // self._z.itemsize if G else C  # a slice of a wider result: one row per gene
@@ -379,6 +411,16 @@ class Result:
                     **{n: _addr(a) for n, a in cols.items()})
         if C and k:
             make_table(args)
+        return cols, gene, comp, rank
+
+    def table(self, top_n=50, full=False, names=None, n_threads=None):
+        """Long table: per comparison its genes by z, highest first (ties by gene index); top_n rows, or all.
+        pval_adj is Benjamini-Hochberg over all genes of the comparison. With names, the gene column is categorical
+        (its categories the names; plain strings when names repeat)."""
+        import pandas as pd
+
+        G = self._z.shape[0]
+        cols, gene, comp, rank = self._make(G if full else min(int(top_n), G), n_threads)
         genes = gene.ravel()
         if names is not None:  # categories, not one string object per row (unless the names repeat)
             names = pd.Index(names)

@@ -804,9 +804,10 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     if (!m.dense && !cur.alloc(N, false)) return E_MEMORY;
     int err = 0;
     tm[1] = omp_get_wtime();
-#pragma omp parallel num_threads(T) reduction(| : err)
-    {
-        const int k = omp_get_thread_num();
+    // chunk k by whichever thread takes it: OpenMP may give fewer threads than T (OMP_THREAD_LIMIT, OMP_DYNAMIC, a
+    // nested region), and every chunk must still be done (thread k doing chunk k left the others' rows uncounted)
+#pragma omp parallel for num_threads(T) schedule(static, 1) reduction(| : err)
+    for (int k = 0; k < T; ++k) {
         int32_t* cc = cb + static_cast<int64_t>(k) * CS;
         for (int64_t p = chunk[k]; p < chunk[k + 1]; ++p) {
             const int64_t r = perm[p];
@@ -938,9 +939,8 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         boff[0] = 0;
         for (int64_t jj = 0; jj < bg; ++jj) boff[jj + 1] = boff[jj] + tot[j0 + jj];
         int maxl = 0, suspect = 0;
-#pragma omp parallel num_threads(T) reduction(| : err, suspect) reduction(max : maxl)
-        {
-            const int k = omp_get_thread_num();
+#pragma omp parallel for num_threads(T) schedule(static, 1) reduction(| : err, suspect) reduction(max : maxl)
+        for (int k = 0; k < T; ++k) {  // chunk k, as in pass 0
             u32* f = fb + static_cast<int64_t>(k) * FS;
             const int32_t* cc = cb + static_cast<int64_t>(k) * CS + j0;
             for (int64_t jj = 0; jj < bg; ++jj) f[jj] = static_cast<u32>(boff[jj] + cc[jj]);
@@ -1015,7 +1015,7 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
 #endif
             if (mlu > static_cast<uint64_t>(MAX_LEVEL) || _mm_cvtsd_f64(vmin) < 0.0) suspect = 1;
             ml = static_cast<u32>(mlu < static_cast<uint64_t>(MAX_LEVEL) ? mlu : MAX_LEVEL);
-            maxl = static_cast<int>(ml);
+            maxl = static_cast<int>(imax(maxl, ml));  // a thread may do several chunks
         }
         if (suspect) {  // name the error: the exact checks over every included row
             int e = 0;

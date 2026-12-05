@@ -10,8 +10,9 @@ res.z, res.pvals, res.pvals_adj, res.logfc, res.pct1, res.pct2   # comparisons x
 res.table(top_n=50, names=var_names)                             # long table, genes by z within each comparison
 ```
 
-- `X`: cells x genes, scipy CSR (indices sorted within each row) or a dense array, log-normalized values. The
-  matrix is not copied.
+- `X`: cells x genes (fewer than 2^30 cells), scipy CSR (indices sorted within each row) or a dense array,
+  log-normalized values. The matrix is not copied (float32 or float64 in native byte order; other types are
+  converted).
 - `codes`: per cell its group 0..k-1, or -1 for a cell that takes part in no test.
 - Several groupings in one pass: `codes` as a cells x K array (two clusterings, or one lineage per column) and
   `comparisons` as a list of K lists (or None) return a list of K results, each the same bytes as a call with that
@@ -21,8 +22,10 @@ res.table(top_n=50, names=var_names)                             # long table, g
   counting levels instead of sorting.
 - The test is the normal approximation of the Mann-Whitney U, tie-corrected (`tie_correct=True`), no continuity
   correction; `pvals_adj` is Benjamini-Hochberg over all genes of a comparison; `logfc` is
-  `log2((expm1(mean1) + 1e-9) / (expm1(mean2) + 1e-9))` of the level means; `pct1`/`pct2` count nonzero cells.
-- Results do not depend on the number of threads, on the CPU, or on the GPU.
+  `log2((expm1(mean1) + 1e-9) / (expm1(mean2) + 1e-9))` of the level means (where that overflows, means above
+  ~709, the difference of the two logs); `pct1`/`pct2` count nonzero cells. `pvals`, `pvals_adj` and `logfc` come
+  from the table's code: the same bytes as `table()`.
+- Results do not depend on the number of threads (nor on how many OpenMP grants), on the CPU, or on the GPU.
 
 Speed notes for callers (measured in docs/experiments.md):
 

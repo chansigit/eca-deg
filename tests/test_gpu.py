@@ -1,6 +1,7 @@
 """The GPU engine gives the CPU engine's bytes. Skipped without eca_deg/_gpu.so or a GPU."""
 
 import os
+import re
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from test_wilcoxon import COMPARISONS, data, outputs
 
 
 def _gpu_ok():
+    """Why the GPU tests cannot run (no _gpu.so, no GPU or driver), else None; any other error fails them all."""
     if not os.path.exists(os.path.join(os.path.dirname(eca_deg.__file__), "_gpu.so")):
         return "no _gpu.so"
     try:
@@ -19,7 +21,9 @@ def _gpu_ok():
             np.ones((4, 2), np.float32), np.array([0, 1, 0, 1]), device="gpu"
         )
     except RuntimeError as e:
-        return str(e)
+        if re.search(r"no CUDA-capable device|CUDA driver|libcuda|insufficient", str(e)):
+            return str(e)
+        return None  # the tests run and show the error
     return None
 
 
@@ -56,9 +60,9 @@ def test_small_groups_stored_zeros_and_types():
     X.data[::7] = 0
     cmp = [(4, None), (5, None), (4, 5), (5, (0, 1)), (0, None)]
     same(X, codes, cmp)
-    X64 = sp.csr_matrix(
-        (X.data.astype(np.float64), X.indices.astype(np.int64), X.indptr), shape=X.shape
-    )
+    X64 = sp.csr_matrix((X.data.astype(np.float64), X.indices, X.indptr), shape=X.shape)
+    X64.indices, X64.indptr = X.indices.astype(np.int64), X.indptr.astype(np.int64)  # the constructor may narrow
+    assert X64.indices.dtype == np.int64
     same(X64, codes, cmp)
 
 
@@ -107,6 +111,12 @@ def test_errors_as_on_the_cpu():
     X.indices[-1] = 5
     with pytest.raises(ValueError, match="out of range"):
         eca_deg.wilcoxon(X, codes, device="gpu")
+
+
+def test_repeated_column_is_an_error_not_a_hang():
+    X = sp.csr_matrix((np.ones(3, np.float32), np.array([0, 0, 1]), np.array([0, 3, 3, 3, 3])), shape=(4, 2))
+    with pytest.raises(ValueError, match="sorted and unique"):
+        eca_deg.wilcoxon(X, np.array([0, 1, 0, 1]), device="gpu")
 
 
 def test_matrix_on_the_gpu():

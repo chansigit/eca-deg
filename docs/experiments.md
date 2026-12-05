@@ -500,6 +500,47 @@ every cell. Import: eca-deg 0.9-1.2 s, illico 2.8 s (7.3 s on first use), scanpy
 - Zen 4 (dev node, EPYC 8224P): dispatch picks `znver4`; the suite passes, including every runnable build giving
   the same bytes.
 
+## Independent review before 0.1.1 (Codex, 12-05)
+
+Codex (gpt-6.2-astra, xhigh, read-only) reviewed the gpu branch at 66afeb5 (the 0.1.1 candidate); its report is
+`wheels/v0.1.1/codex-review-66afeb5.md` in the run directory. Every finding was run against the built 0.1.1 wheel
+(`wheels/v0.1.1/review/repro.py`); tests/test_inputs.py holds one test per confirmed finding (all 7 fail on the
+66afeb5 wheel, pass after the fixes).
+
+| Finding | Checked | Fix |
+|---|---|---|
+| Fewer OpenMP threads than `n_threads` (OMP_THREAD_LIMIT, OMP_DYNAMIC, a nested region): pass 0 and the copy gave chunk k to thread k, so the other chunks' rows were never counted | wrong result: 2 threads asked, 1 granted, pct1 0.667 -> 0 | the chunks are loop iterations (`omp for schedule(static, 1)`), the largest level a max over chunks; same assignment when all threads come |
+| A dense view whose rows are not a whole number of elements apart (structured array field, strides (9, 4)) | wrong result: row starts read from the wrong byte | copied when `strides[0] % itemsize` |
+| `Result.pvals`, `pvals_adj` and `logfc` in numpy/scipy, the table in msun | different: complete separation of 723 + 723 cells, scipy erfc 0, the table a subnormal p | the attributes come from the table's code (one full table, scattered back, kept): the same bytes |
+| CSR `indptr` not checked (length, start, monotone, end within the arrays) | read past the arrays | checked at the Python boundary (host and cupyx) |
+| Non-native byte order: `>f8` narrowed to float32 | level 2 -> 1 for 0.015 | float64 stays float64 in native order; complex rejected |
+| `levels_per_unit` 0, negative, NaN | NaN/inf means | must be a positive number |
+| logFC where expm1 overflows (means above ~709: counts at levels_per_unit 1) | NaN for equal means | `em::logfc`: where the direct formula is not finite, the difference of the logs (x log2 e where expm1 overflows); the vector path only takes finite lanes, so the same bytes |
+| A grouping of only -1 among several | IndexError for the whole call | empty runs for it |
+| Unsigned codes; a comparison label 0.9 taken as group 0 | OverflowError; silent | unsigned codes converted; labels through `operator.index` (TypeError) |
+| GPU host CSR with a row longer than the gene count (repeated columns) | the chunk loop never advanced (hang) | E_UNSORTED from the row lengths |
+| GPU scratch allocated for every block of the card before the block count was cut to the genes | 1.17 GiB for one gene at level 65,535 | cut first |
+| GPU: device memory taken before the call lock (two waiting calls hold both inputs); the lock released before the stream drained on an error path (the next call could refill a pinned buffer in flight); an event leaked when the second one failed | by reading | the lock first, a guard drains the stream on every exit, events destroyed on a failed constructor |
+| `table()`: a failed allocation inside the OpenMP region ends the process; a thread per requested thread even for one tile | by reading | threads capped at the tiles, allocations caught in the region and raised after it as MemoryError |
+| 1 billion cells (int32 weights), blocks over 2^32 values, 2^31 genes | limits | checked: fewer than 2^30 rows and 2^31 columns, `block_entries` at most 2^31 |
+| GPU tests skipped on any RuntimeError; the int64 CSR tests could get int32 indices back from scipy's constructor | test gaps | skipped only without a GPU or driver; int64 set after construction and asserted |
+| pandas only a test dependency though `table()` needs it | packaging | a dependency |
+
+Not changed: the sdist (none is published; the wheels come from `tools/build-wheels.sh`); the ISA check exempts any
+`[clone .…]` function (needed for emath's clones inside the variant objects; it cannot tell a baseline object's own
+clone); explicit zeros in a CSR still take space in the copy and on the GPU (results are right; such matrices are
+rare).
+
+After the fixes (snapshot `rev1`), L40S (job 54834926): 37 tests passed on the card; K562 from device memory at 16
+threads, full table, vs rest 0.397 s (engine 0.212), vs control 0.379 s, as before (0.404 / 0.398 s).
+
+Codex's optimization ideas, to measure next: (1) the table's top k rows on the GPU, only C x k rows to the host
+(the dropped GPU table brought all 17.6 M down); (2) on cupyx input, counting while packing, or scattering from the
+CSR directly without the 4-bytes-a-value packed copy; (3) the CPU top-k prescan walks a tie block once per selected
+gene (O(k x block) when many genes tie); (4) GPU scratch by task (no reference-set histograms for vs-rest only; one
+high-level gene pushes every gene to global scratch); (5) the full table's logFC recomputes expm1 of a shared
+reference's mean for every comparison.
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the
@@ -509,5 +550,6 @@ every cell. Import: eca-deg 0.9-1.2 s, illico 2.8 s (7.3 s on first use), scanpy
   The slot is never read; `order` has m + 1. Found by the cross-build test once it compared full tables;
   the suite now also passes a `-D_GLIBCXX_ASSERTIONS` build (`ECA_DEG_DEBUG=-D_GLIBCXX_ASSERTIONS`), which
   aborts on the old code.
-- libm's `erfc` and scipy's differ by about 1e-13 relative; table p-values are tested with `rtol=1e-12`.
+- libm's `erfc` and scipy's differ by about 1e-13 relative, and scipy's reaches 0 where msun's still gives a
+  subnormal p: the attributes now come from the table's code (same bytes).
 - scanpy 1.13 (`wilcoxon_illico`) needs Python ≥ 3.13; the comparison environment is a separate 3.13 image.

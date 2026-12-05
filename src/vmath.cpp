@@ -16,9 +16,7 @@ namespace ED_NS {
 // the vector code goes through the scalar functions
 void logfc(const float* a, const float* b, double* out, int64_t n) {
     namespace v = em::v4;
-    auto one = [](float x, float y) {
-        return em::log2((em::expm1(static_cast<double>(x)) + 1e-9) / (em::expm1(static_cast<double>(y)) + 1e-9));
-    };
+    auto one = [](float x, float y) { return em::logfc(x, y); };
     int64_t g = 0;
 #ifdef __AVX2__  // without AVX2 the 64-bit lane compares and shifts are emulated: 2x slower than scalar
     for (; g + 4 <= n; g += 4) {

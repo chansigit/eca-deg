@@ -267,6 +267,16 @@ ED_HD double erfc(double x) {
     return hx > 0 ? 0.0 : 2.0;
 }
 
+// log2 of expm1(x) + 1e-9 for x where expm1 overflows: x log2(e) (the rest is below 2^-1000 of it)
+ED_HD double log2_expm1(double x, double e) { return e - e == 0.0 ? log2(e + 1e-9) : x * 1.44269504088896340736; }
+
+// log2 fold change of two log1p means (scanpy's): log2((expm1(a) + 1e-9) / (expm1(b) + 1e-9)); where that is not
+// finite (a mean above ~709, e.g. counts with levels_per_unit 1, or a quotient beyond the doubles), the difference of
+// the two logs. The vector logfc (vmath.cpp) takes only the finite case, so both give the same bytes.
+ED_HD double logfc(double a, double b) {
+    const double ea = expm1(a), eb = expm1(b), r = log2((ea + 1e-9) / (eb + 1e-9));
+    return r - r == 0.0 ? r : log2_expm1(a, ea) - log2_expm1(b, eb);
+}
 
 #ifndef __CUDACC__
 // Four lanes at a time (GCC vector extensions: one AVX register, two SSE2 ones in the baseline build): expm1 and log2

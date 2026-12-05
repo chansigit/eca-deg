@@ -84,9 +84,15 @@ struct HBuf {  // pinned host memory
     size_t cap = 0;
 };
 struct Events {  // two events, destroyed with the call
-    cudaEvent_t e[2];
+    cudaEvent_t e[2] = {};
     Events() {
-        for (auto& x : e) ck(cudaEventCreateWithFlags(&x, cudaEventDisableTiming), "cudaEventCreate");
+        for (int i = 0; i < 2; ++i) {
+            const cudaError_t r = cudaEventCreateWithFlags(&e[i], cudaEventDisableTiming);
+            if (r != cudaSuccess) {  // the destructor does not run for a constructor that throws
+                for (int j = 0; j < i; ++j) cudaEventDestroy(e[j]);
+                ck(r, "cudaEventCreate");
+            }
+        }
     }
     ~Events() {
         for (auto& x : e) cudaEventDestroy(x);
@@ -599,7 +605,11 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
             roff[p + 1] = c;
         }
     } else {
-        for (i64 p = 0; p < N; ++p) roff[p + 1] = M.indptr[perm[p] + 1] - M.indptr[perm[p]];
+        for (i64 p = 0; p < N; ++p) {
+            const i64 n = M.indptr[perm[p] + 1] - M.indptr[perm[p]];
+            if (n > ng) return E_UNSORTED;  // a column twice (and a chunk below must hold a whole row)
+            roff[p + 1] = n;
+        }
     }
     for (i64 p = 0; p < N; ++p) roff[p + 1] += roff[p];
     const i64 nnz = roff[N];
@@ -626,6 +636,13 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     ck(cudaGetDevice(&dev), "cudaGetDevice");
     ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "attribute");
     ck(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev), "attribute");
+    // one call at a time per process: the pinned buffers are shared, and two calls must not hold the device memory of
+    // both while one waits. On every way out the stream is drained before the lock goes: no copy from a pinned buffer
+    // may still run when the next call fills it.
+    std::lock_guard<std::mutex> lock(one_call);
+    struct Drain {
+        ~Drain() { cudaStreamSynchronize(0); }
+    } drain;
     DBuf<u32> dpacked;
     DBuf<u16> dlev;
     DBuf<i64> dgentry, dtotal, dgstart;
@@ -635,7 +652,6 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     dcnt.alloc(static_cast<i64>(G) * ng, "device memory for the counts per group and gene");
     ck(cudaMemset(dcnt.p, 0, static_cast<size_t>(G) * ng * sizeof(int)), "memset");
     const i64 CH = i64(1) << 24;  // values per chunk (64 MB): a row has at most 65,536
-    std::lock_guard<std::mutex> lock(one_call);
     HBuf* hb = pinned;
     Events fr;  // fr.e[b]: buffer b's upload done
     for (int b = 0; b < 2; ++b)
@@ -813,6 +829,7 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, genes_kernel, NT, smem), "occupancy");
         blocks = sms * std::max(per_sm, 1);
     } else {
+        blocks = static_cast<int>(std::min<i64>(blocks, std::max<i64>(ng, 1)));  // scratch for the blocks that run
         dscratch.alloc(static_cast<i64>(blocks) * d.scr_ints, "device scratch");
         d.scratch = dscratch.p;
     }

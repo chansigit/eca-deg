@@ -209,14 +209,9 @@ def test_same_bytes_for_threads_blocks_layouts_and_types():
         )
         == base
     )
-    big = sp.csr_matrix(
-        (
-            X.data.astype(np.float64),
-            X.indices.astype(np.int64),
-            X.indptr.astype(np.int64),
-        ),
-        X.shape,
-    )
+    big = sp.csr_matrix((X.data.astype(np.float64), X.indices, X.indptr), X.shape)
+    big.indices, big.indptr = X.indices.astype(np.int64), X.indptr.astype(np.int64)  # scipy's constructor may narrow
+    assert big.indices.dtype == np.int64
     assert outputs(eca_deg.wilcoxon(big, codes, COMPARISONS, n_threads=5)) == base
     wide = np.zeros((dense.shape[0], dense.shape[1] + 7), np.float32)
     wide[:, 3 : 3 + dense.shape[1]] = dense
@@ -296,12 +291,9 @@ def test_table_and_bh():
     m = dense.shape[1]
     np.testing.assert_array_equal(c, np.repeat(np.arange(3, dtype=np.int32), m))
     np.testing.assert_array_equal(full["rank"], np.tile(np.arange(m, dtype=np.int32), 3))
-    np.testing.assert_array_equal(full["z"], res.z[c, g])
-    np.testing.assert_allclose(full["pval"], res.pvals[c, g], rtol=1e-12)  # libm erfc vs scipy erfc
-    np.testing.assert_allclose(full["pval_adj"], res.pvals_adj[c, g], rtol=1e-12)
-    np.testing.assert_allclose(full["logfc"], res.logfc[c, g], rtol=1e-12)
-    np.testing.assert_array_equal(full["pct1"], res.pct1[c, g])
-    np.testing.assert_array_equal(full["pct2"], res.pct2[c, g])
+    for col, attr in (("z", "z"), ("pval", "pvals"), ("pval_adj", "pvals_adj"), ("logfc", "logfc"),
+                      ("pct1", "pct1"), ("pct2", "pct2")):  # the attributes are the table's bytes
+        assert full[col].to_numpy().tobytes() == getattr(res, attr)[c, g].tobytes(), col
 
 
 def test_table_ties_and_zeros():

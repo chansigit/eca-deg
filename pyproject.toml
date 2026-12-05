@@ -9,14 +9,14 @@ description = "Fast Wilcoxon rank-sum tests for single-cell clusters, built for 
 readme = "README.md"
 requires-python = ">=3.9"
 license = "BSD-3-Clause"
-dependencies = ["numpy>=1.21", "scipy>=1.7"]
+dependencies = ["numpy>=1.21", "scipy>=1.7", "pandas"]  # pandas: Result.table
 
 [project.urls]
 Homepage = "https://github.com/chansigit/eca-deg"
 Experiments = "https://github.com/chansigit/eca-deg/blob/main/docs/experiments.md"
 
 [project.optional-dependencies]
-test = ["pytest", "pandas"]
+test = ["pytest"]
 
 [tool.setuptools]
 packages = ["eca_deg"]

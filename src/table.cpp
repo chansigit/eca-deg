@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "eca_deg.hpp"
@@ -85,18 +86,30 @@ void table(const TableIn& in, const TableOut& out) {
     const double dm = static_cast<double>(m);
     const bool wide = k * 8 > m;  // most genes go out: the tile's means and counts contiguous too
     const LogfcFn lfc = wide ? logfc_fn() : nullptr;  // then every gene's log fold change at once, in vectors
-#pragma omp parallel num_threads(in.n_threads > 0 ? in.n_threads : 1)
+    // no more threads than tiles (each thread's work space is ~100 bytes per gene); an allocation failure inside the
+    // parallel region must not leave it as an exception (that ends the process): it is raised after the region
+    const int nthr = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(in.n_threads > 0 ? in.n_threads : 1, tiles)));
+    int oom = 0;
+#pragma omp parallel num_threads(nthr) reduction(| : oom)
     {
         // order: one slot more, for the unconditional store after the last negative z (the positives behind it)
-        std::vector<int32_t> order(m + 1), ga(m), it(m), pos(m), be(m);
-        std::vector<uint64_t> ka(m), kt(m);
-        std::vector<double> zt(TB * m), q(m), pb(m);
-        std::vector<float> m1t(wide ? TB * m : 0), m2t(wide ? TB * m : 0);
-        std::vector<int32_t> n1t(wide ? TB * m : 0), n2t(wide ? TB * m : 0);
-        std::vector<double> lf(wide ? m : 0);
-        std::vector<uint32_t> cnt(4 << 11);
+        std::vector<int32_t> order, ga, it, pos, be;
+        std::vector<uint64_t> ka, kt;
+        std::vector<double> zt, q, pb;
+        std::vector<float> m1t, m2t;
+        std::vector<int32_t> n1t, n2t;
+        std::vector<double> lf;
+        std::vector<uint32_t> cnt;
+        try {
+            order.resize(m + 1), ga.resize(m), it.resize(m), pos.resize(m), be.resize(m), ka.resize(m), kt.resize(m);
+            zt.resize(TB * m), q.resize(m), pb.resize(m), cnt.resize(4 << 11);
+            if (wide) m1t.resize(TB * m), m2t.resize(TB * m), n1t.resize(TB * m), n2t.resize(TB * m), lf.resize(m);
+        } catch (const std::bad_alloc&) {
+            oom = 1;
+        }
 #pragma omp for schedule(dynamic, 1)
         for (int64_t t = 0; t < tiles; ++t) {
+            if (oom) continue;
             const int64_t c0 = t * TB, nt = std::min(TB, C - c0);
             for (int64_t g = 0; g < m; ++g)  // the tile's columns, contiguous
                 for (int64_t i = 0; i < nt; ++i) zt[i * m + g] = in.z[g * in.ld + c0 + i];
@@ -198,9 +211,7 @@ void table(const TableIn& in, const TableOut& out) {
                     if (wide) {
                         out.logfc[o] = lf[g];
                     } else {
-                        const double e1 = em::expm1(static_cast<double>(in.mean1[e])),
-                                     e2 = em::expm1(static_cast<double>(in.mean2[e]));
-                        out.logfc[o] = em::log2((e1 + 1e-9) / (e2 + 1e-9));
+                        out.logfc[o] = em::logfc(in.mean1[e], in.mean2[e]);
                     }
                     out.pct1[o] = c1 / n1;
                     out.pct2[o] = c2 / n2;
@@ -213,6 +224,7 @@ void table(const TableIn& in, const TableOut& out) {
             }
         }
     }
+    if (oom) throw std::bad_alloc();
 }
 
 }  // namespace ed
