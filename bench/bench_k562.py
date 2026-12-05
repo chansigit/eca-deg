@@ -161,6 +161,7 @@ print(
     json.dumps(
         dict(
             tool=tool,
+            engine=eca_deg.engine_name() if tool == "ecadeg" else None,
             task=task,
             fmt=fmt,
             threads=T,

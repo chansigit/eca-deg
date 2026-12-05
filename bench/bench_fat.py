@@ -107,7 +107,7 @@ for _ in range(reps):
         runs.append(dict(wall=time.perf_counter() - t, cpu=time.process_time() - c, mem=(pk.peak - pk.base) / 2**20))
 first = runs[0]["wall"]
 rest = sorted(r["wall"] for r in runs[1:]) or [first]
-print(json.dumps(dict(tool=tool, data="fat", key=k["key"], view=view, threads=T, comparisons=len(glob) + len(loc),
+print(json.dumps(dict(tool=tool, engine=eca_deg.engine_name() if tool == "ecadeg" else None, data="fat", key=k["key"], view=view, threads=T, comparisons=len(glob) + len(loc),
                       import_s=round(t_import, 2), first_s=round(first, 3), median_s=round(float(np.median(rest)), 3), min_s=round(rest[0], 3),
                       cpu_s=round(sorted(r["cpu"] for r in runs)[len(runs) // 2], 2),
                       mem_mb=round(max(r["mem"] for r in runs)), cells=X.shape[0], genes=X.shape[1],
