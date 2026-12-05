@@ -170,6 +170,8 @@ struct Scratch {
     Buf<int32_t> hf, wf;            // the histogram of every included row and its weights (hf zero between genes)
     Buf<int32_t> hg;                // the counting mode: one histogram per cluster
     Buf<int64_t> lq;                // and each cluster's sum of levels
+    Buf<int32_t> top;               // per cluster: 1 + its highest level in this gene (its histogram's range)
+    Buf<u16> gm;                    // per group: its highest level in this gene
     bool full = false;              // hf holds this gene's histogram
     int64_t f_lsum = 0, f_nz = 0;
     u128 f_ties = 0;
@@ -366,7 +368,7 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
         int32_t* ha = S.ha.p;
-        int64_t nr = 0, rs = 0, lsr = 0;
+        int64_t nr = 0, rs = 0, lsr = 0, Lr = 1, Lw = 1;  // the levels of the references, and of the targets
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
             runs<ONE>(c, t.job_ref[m], s, go, base, [&](const u16* p, const u16* pe) {
                 rs += pe - p;
@@ -376,10 +378,12 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
                 }
             });
             nr += c.size[t.job_ref[m]];
+            Lr = imax(Lr, S.top[t.job_ref[m]]);
         }
+        for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) Lw = imax(Lw, S.top[t.target[t.job_cmp[m]]]);
         hr[0] += static_cast<int32_t>(nr - rs);
-        weights(hr, wr, Lp);
-        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lp, c.small, c.tiny) : 0;
+        weights(hr, wr, Lw);  // hr is zero above Lr
+        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lr, c.small, c.tiny) : 0;
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
             const int32_t ci = t.job_cmp[m], q = t.target[ci];
@@ -444,7 +448,7 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
             }
             put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
-        std::memset(hr, 0, Lp * sizeof(int32_t));
+        std::memset(hr, 0, Lr * sizeof(int32_t));
     }
 }
 
@@ -456,9 +460,10 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
     if ((S.hg.n < nk * Lp && !S.hg.alloc(nk * Lp, false)) || (S.lq.n < nk && !S.lq.alloc(nk, false))) return false;
     int32_t* hg = S.hg.p;
     int64_t* lq = S.lq.p;
-    std::memset(hg, 0, nk * Lp * sizeof(int32_t));
+    const int32_t* top = S.top.p;  // cluster q's histogram is hg[(q - q0) * Lp, + top[q]); the rest is not written
     for (int64_t q = q0; q < q0 + nk; ++q) {
         int32_t* hh = hg + (q - q0) * Lp;
+        std::memset(hh, 0, top[q] * sizeof(int32_t));
         int64_t sc = 0, ls = 0;  // the level sum here, not as l * hh[l] in the comparisons (a 64-bit product)
         runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
             sc += pe - p;
@@ -474,7 +479,7 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
         const Uni U = universe(c, S, k, Lp, [&](int32_t* h, int64_t& ls) -> int64_t {
             for (int64_t q = 0; q < nk; ++q) {
                 const int32_t* hh = hg + q * Lp;
-                for (int64_t l = 0; l < Lp; ++l) h[l] += hh[l];
+                for (int64_t l = 0, n = top[q0 + q]; l < n; ++l) h[l] += hh[l];
                 ls += lq[q];
             }
             return c.uN[k];  // hg counts every row, the zeros that are not stored too
@@ -483,7 +488,7 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
             const int32_t ci = t.rest[i], q = t.target[ci];
             const int32_t* hh = hg + (q - q0) * Lp;
             uint64_t uu = 0;
-            for (int64_t l = 0; l < Lp; ++l) uu += mulw(hh[l], U.w[l]);
+            for (int64_t l = 0, n = top[q]; l < n; ++l) uu += mulw(hh[l], U.w[l]);
             const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q - q0];
             const int64_t na = c.size[q], nr = c.uN[k] - na, nz = na - hh[0];
             put(c, j, ci, u2 - na * na, na, nr, U.ties, nz, U.nz - nz, ls, U.lsum - ls);
@@ -493,27 +498,34 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
     for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
-        int64_t nr = 0, lsr = 0;
+        int64_t nr = 0, lsr = 0, Lr = 1, Lw = 1;
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
             const int32_t q = t.job_ref[m];
             const int32_t* hh = hg + (q - q0) * Lp;
-            for (int64_t l = 0; l < Lp; ++l) hr[l] += hh[l];
+            for (int64_t l = 0, n = top[q]; l < n; ++l) hr[l] += hh[l];
             nr += c.size[q];
             lsr += lq[q - q0];
+            Lr = imax(Lr, top[q]);
         }
-        weights(hr, wr, Lp);
+        for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) Lw = imax(Lw, top[t.target[t.job_cmp[m]]]);
+        weights(hr, wr, Lw);
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
             const int32_t ci = t.job_cmp[m], q = t.target[ci];
             const int32_t* hh = hg + (q - q0) * Lp;
+            const int64_t n = top[q];
             uint64_t uu = 0;
-            for (int64_t l = 0; l < Lp; ++l) uu += mulw(hh[l], wr[l]);
+            for (int64_t l = 0; l < n; ++l) uu += mulw(hh[l], wr[l]);
             const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q - q0];
             const int64_t na = c.size[q], nz = na - hh[0];
-            const u128 ties = c.tie ? tie_sum(hr, hh, Lp, c.small, c.tiny) : 0;
+            u128 ties = 0;
+            if (c.tie) {  // the target's levels, then the references' above them
+                ties = tie_sum(hr, hh, n, c.small, c.tiny);
+                if (Lr > n) ties += tie_sum(hr + n, nullptr, Lr - n, c.small, c.tiny);
+            }
             put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
-        std::memset(hr, 0, Lp * sizeof(int32_t));
+        std::memset(hr, 0, Lr * sizeof(int32_t));
     }
     return true;
 }
@@ -521,8 +533,23 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
 // All comparisons for one gene. s: its levels, groups in order; go[g]..go[g+1]: group g's run in s.
 bool gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u32 base, int64_t j) {
     const Tests& t = *c.t;
+    const int64_t G = t.n_groups, nc = t.gr_ptr[t.n_groupings];
+    if ((S.gm.n < G && !S.gm.alloc(G, false)) || (S.top.n < nc && !S.top.alloc(nc, false))) return false;
+    u16* gm = S.gm.p;
     u16 mx = 0;
-    for (int64_t e = 0; e < len; ++e) mx = s[e] > mx ? s[e] : mx;
+    for (int64_t g = 0; g < G; ++g) {  // each group's highest level, then each cluster's (its runs of groups)
+        const u16* p = s + (go[g] - base);
+        u16 m = 0;
+        for (int64_t e = 0, n = go[g + 1] - go[g]; e < n; ++e) m = p[e] > m ? p[e] : m;
+        gm[g] = m;
+        mx = m > mx ? m : mx;
+    }
+    for (int64_t q = 0; q < nc; ++q) {
+        u16 m = 0;
+        for (int64_t r = t.cl_ptr[q]; r < t.cl_ptr[q + 1]; ++r)
+            for (int32_t g = t.cl_run[2 * r]; g < t.cl_run[2 * r + 1]; ++g) m = gm[g] > m ? gm[g] : m;
+        S.top[q] = m + 1;
+    }
     const int64_t L = mx, Lp = L + 1;
     bool ok = true;
     S.full = false;
