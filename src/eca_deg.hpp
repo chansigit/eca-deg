@@ -72,6 +72,9 @@ struct TableOut {  // [n_comp][k]
     double *z, *p, *padj, *logfc, *pct1, *pct2;
 };
 void table(const TableIn&, const TableOut&);
+// out[g] = log2((expm1(a[g]) + 1e-9) / (expm1(b[g]) + 1e-9)) in the CPU build dispatch.cpp picks (src/vmath.cpp)
+using LogfcFn = void (*)(const float* a, const float* b, double* out, int64_t n);
+LogfcFn logfc_fn();
 
 using RunFn = int (*)(const Matrix&, const Tests&, const Out&);
 const char* kernel_name();

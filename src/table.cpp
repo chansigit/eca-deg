@@ -83,15 +83,17 @@ void table(const TableIn& in, const TableOut& out) {
     constexpr int64_t TB = 8;  // comparisons per tile: one cache line of the gene-major z
     const int64_t tiles = (C + TB - 1) / TB;
     const double dm = static_cast<double>(m);
+    const bool wide = k * 8 > m;  // most genes go out: the tile's means and counts contiguous too
+    const LogfcFn lfc = wide ? logfc_fn() : nullptr;  // then every gene's log fold change at once, in vectors
 #pragma omp parallel num_threads(in.n_threads > 0 ? in.n_threads : 1)
     {
         // order: one slot more, for the unconditional store after the last negative z (the positives behind it)
         std::vector<int32_t> order(m + 1), ga(m), it(m), pos(m), be(m);
         std::vector<uint64_t> ka(m), kt(m);
         std::vector<double> zt(TB * m), q(m), pb(m);
-        const bool wide = k * 8 > m;  // most genes go out: the tile's means and counts contiguous too
         std::vector<float> m1t(wide ? TB * m : 0), m2t(wide ? TB * m : 0);
         std::vector<int32_t> n1t(wide ? TB * m : 0), n2t(wide ? TB * m : 0);
+        std::vector<double> lf(wide ? m : 0);
         std::vector<uint32_t> cnt(4 << 11);
 #pragma omp for schedule(dynamic, 1)
         for (int64_t t = 0; t < tiles; ++t) {
@@ -183,6 +185,7 @@ void table(const TableIn& in, const TableOut& out) {
                     q[r] = run;
                 }
                 const double n1 = static_cast<double>(in.n1[c]), n2 = static_cast<double>(in.n2[c]);
+                if (wide) lfc(m1t.data() + i * m, m2t.data() + i * m, lf.data(), m);
                 for (int64_t r = 0; r < k; ++r) {
                     const int64_t g = order[r], e = g * in.ld + c, o = c * k + r;
                     const int64_t b = be[pos[g]];
@@ -191,10 +194,14 @@ void table(const TableIn& in, const TableOut& out) {
                     out.p[o] = pb[b];
                     out.padj[o] = q[b];
                     const int64_t et = i * m + g;
-                    const float a1 = wide ? m1t[et] : in.mean1[e], a2 = wide ? m2t[et] : in.mean2[e];
                     const int32_t c1 = wide ? n1t[et] : in.nz1[e], c2 = wide ? n2t[et] : in.nz2[e];
-                    const double e1 = em::expm1(static_cast<double>(a1)), e2 = em::expm1(static_cast<double>(a2));
-                    out.logfc[o] = em::log2((e1 + 1e-9) / (e2 + 1e-9));
+                    if (wide) {
+                        out.logfc[o] = lf[g];
+                    } else {
+                        const double e1 = em::expm1(static_cast<double>(in.mean1[e])),
+                                     e2 = em::expm1(static_cast<double>(in.mean2[e]));
+                        out.logfc[o] = em::log2((e1 + 1e-9) / (e2 + 1e-9));
+                    }
                     out.pct1[o] = c1 / n1;
                     out.pct2[o] = c2 / n2;
                 }

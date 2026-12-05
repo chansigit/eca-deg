@@ -18,10 +18,12 @@
 #include <cstdint>
 #include <cstring>
 
+// static: every per-CPU build that includes this keeps its own copies (a shared inline copy, kept once at link time,
+// could carry another build's instructions).
 #ifdef __CUDACC__
-#define ED_HD __host__ __device__ __forceinline__
+#define ED_HD static __host__ __device__ __forceinline__
 #else
-#define ED_HD inline
+#define ED_HD static inline
 #endif
 
 namespace ed {
@@ -264,6 +266,101 @@ ED_HD double erfc(double x) {
     }
     return hx > 0 ? 0.0 : 2.0;
 }
+
+
+#ifndef __CUDACC__
+// Four lanes at a time (GCC vector extensions: one AVX register, two SSE2 ones in the baseline build): expm1 and log2
+// above with their branches as selects, the same operations per lane, so the same bytes for every lane that *_ok
+// accepts; the caller sends the others to the scalar functions.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"  // static inline: no call crosses a build
+namespace v4 {
+typedef double vd __attribute__((vector_size(32)));
+typedef int64_t vi __attribute__((vector_size(32)));
+typedef uint64_t vu __attribute__((vector_size(32)));
+
+static inline vd dsplat(double x) { return vd{x, x, x, x}; }
+static inline vi isplat(int64_t x) { return vi{x, x, x, x}; }
+static inline bool all(vi m) { return (m[0] & m[1] & m[2] & m[3]) != 0; }
+
+// expm1's special cases left to the scalar function: NaN, infinities, x <= -56 ln2, |x| >= 709.78 (by the high word)
+static inline vi expm1_ok(vd x) {
+    const vu u = (vu)x;
+    const vi hx = (vi)((u >> 32) & 0x7fffffffu);
+    return (hx < 0x4043687A) | (((vi)(u >> 63) == 0) & (hx < 0x40862E42));
+}
+
+static inline vd expm1(vd x) {
+    constexpr double ln2_hi = 6.93147180369123816490e-01, ln2_lo = 1.90821492927058770002e-10,
+                     invln2 = 1.44269504088896338700e+00, Q1 = -3.33333333333331316428e-02,
+                     Q2 = 1.58730158725481460165e-03, Q3 = -7.93650757867487942473e-05,
+                     Q4 = 4.00821782732936239552e-06, Q5 = -2.01099218183624371326e-07;
+    const vu u = (vu)x;
+    const vi hx = (vi)((u >> 32) & 0x7fffffffu), neg = (vi)(u >> 63) != 0;
+    // k: 0 for |x| <= 0.5 ln2, +-1 below 1.5 ln2, else (int)(x / ln2 +- 0.5); x - k ln2 as the scalar code's hi - lo
+    // (for k = +-1 and 0 the products by k are exact, so the same doubles as its separate branches)
+    vd tk = __builtin_convertvector(__builtin_convertvector(invln2 * x + (neg ? dsplat(-0.5) : dsplat(0.5)), vi), vd);
+    tk = hx < 0x3FF0A2B2 ? (neg ? dsplat(-1.0) : dsplat(1.0)) : tk;
+    tk = hx > 0x3fd62e42 ? tk : dsplat(0.0);
+    const vd hi = x - tk * ln2_hi, lo = tk * ln2_lo;
+    const vd xr = hi - lo, c = (hi - xr) - lo;
+    const vd hfx = 0.5 * xr, hxs = xr * hfx;
+    const vd r1 = 1.0 + hxs * (Q1 + hxs * (Q2 + hxs * (Q3 + hxs * (Q4 + hxs * Q5))));
+    const vd t = 3.0 - r1 * hfx;
+    const vd e0 = hxs * ((r1 - t) / (6.0 - xr * t));
+    const vd r0 = xr - (xr * e0 - hxs);  // k == 0
+    const vd e = (xr * (e0 - c) - c) - hxs;
+    const vi k = __builtin_convertvector(tk, vi);
+    const vd twopk = (vd)(((vu)(0x3ff + k)) << 52);
+    const vd rm1 = 0.5 * (xr - e) - 0.5;                                               // k == -1
+    const vd rp1 = xr < -0.25 ? -2.0 * (e - (xr + 0.5)) : 1.0 + 2.0 * (xr - e);         // k == 1
+    vd y = 1.0 - (e - xr);
+    y = k == 1024 ? y * 2.0 * 0x1p1023 : y * twopk;
+    const vd rfar = y - 1.0;                                                           // k <= -2 or k > 56
+    const vi ks = k < 0 ? isplat(0) : (k > 31 ? isplat(31) : k), kh = k < 0 ? isplat(0) : (k > 1023 ? isplat(1023) : k);
+    const vd one_minus = (vd)(((vu)(0x3ff00000 - (isplat(0x200000) >> ks))) << 32);     // 1 - 2^-k
+    const vd rmid = (one_minus - (e - xr)) * twopk;                                    // 2 <= k < 20
+    const vd twomk = (vd)(((vu)(0x3ff - kh)) << 52);                                   // 2^-k
+    const vd rhigh = ((xr - (e + twomk)) + 1.0) * twopk;                               // 20 <= k <= 56
+    vd r = ((k <= -2) | (k > 56)) ? rfar : (k < 20 ? rmid : rhigh);
+    r = k == 1 ? rp1 : r;
+    r = k == -1 ? rm1 : r;
+    r = k == 0 ? r0 : r;
+    return hx < 0x3c900000 ? x : r;  // |x| < 2^-54
+}
+
+// log2's special cases left to the scalar function: zero, negative, subnormal, infinite or NaN x
+static inline vi log2_ok(vd x) {
+    const vi hx = (vi)(((vu)x) >> 32);
+    return (hx >= 0x00100000) & (hx < 0x7ff00000);
+}
+
+static inline vd log2(vd x) {
+    constexpr double ivln2hi = 1.44269504072144627571e+00, ivln2lo = 1.67517131648865118353e-10,
+                     Lg1 = 6.666666666666735130e-01, Lg2 = 3.999999999940941908e-01, Lg3 = 2.857142874366239149e-01,
+                     Lg4 = 2.222219843214978396e-01, Lg5 = 1.818357216161805012e-01, Lg6 = 1.531383769920937332e-01,
+                     Lg7 = 1.479819860511658591e-01;
+    const vu u = (vu)x, lx = u & 0xffffffffu;
+    const vi hx0 = (vi)(u >> 32);
+    const vi hx = hx0 & 0x000fffff, i = (hx + 0x95f64) & 0x100000;
+    const vi k = ((hx0 >> 20) - 1023) + (i >> 20);
+    const vd xn = (vd)((((vu)(hx | (i ^ 0x3ff00000))) << 32) | lx);
+    const vd y = __builtin_convertvector(k, vd);
+    const vd f = xn - 1.0, hfsq = 0.5 * f * f;
+    const vd s = f / (2.0 + f), z = s * s, w = z * z;
+    const vd t1 = w * (Lg2 + w * (Lg4 + w * Lg6)), t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+    const vd r = s * (hfsq + (t2 + t1));
+    const vd hi = (vd)(((vu)(f - hfsq)) & 0xffffffff00000000u);
+    const vd lo = (f - hi) - hfsq + r;
+    const vd val_hi = hi * ivln2hi;
+    vd val_lo = (lo + hi) * ivln2lo + lo * ivln2hi;
+    const vd w2 = y + val_hi;
+    val_lo += (y - w2) + val_hi;
+    return ((hx0 == 0x3ff00000) & (lx == 0)) ? dsplat(0.0) : val_lo + w2;
+}
+}  // namespace v4
+#pragma GCC diagnostic pop
+#endif
 
 }  // namespace em
 }  // namespace ed

@@ -1,5 +1,5 @@
-# The engine (src/engine.cpp) is compiled once per CPU family, each into its own namespace; src/dispatch.cpp picks
-# one at run time. Every build: -O3, no fast-math, no FMA contraction (-ffp-contract=off): all give the same bytes.
+# The engine (src/engine.cpp) and the table's vector math (src/vmath.cpp) are compiled once per CPU family, each
+# into its own namespace; src/dispatch.cpp picks one at run time. Every build: -O3, no fast-math, no FMA contraction (-ffp-contract=off): all give the same bytes.
 import os
 from concurrent.futures import ThreadPoolExecutor
 
@@ -22,7 +22,7 @@ class BuildExt(build_ext):
     def build_extension(self, ext):
         def one(variant):
             ns, march = variant
-            return self.compiler.compile(["src/engine.cpp"], output_dir=f"{self.build_temp}/{ns}",
+            return self.compiler.compile(["src/engine.cpp", "src/vmath.cpp"], output_dir=f"{self.build_temp}/{ns}",
                                          macros=[("ED_NS", ns)], include_dirs=["src"], extra_postargs=COMMON + [march])
 
         with ThreadPoolExecutor(len(VARIANTS)) as pool:  # every build compiles at once
@@ -30,6 +30,6 @@ class BuildExt(build_ext):
         super().build_extension(ext)
 
 
-ext = Extension("eca_deg._core", ["eca_deg/_core.pyx", "src/dispatch.cpp", "src/table.cpp"], include_dirs=["src"], language="c++", depends=["src/engine.cpp", "src/eca_deg.hpp", "src/emath.hpp"],
+ext = Extension("eca_deg._core", ["eca_deg/_core.pyx", "src/dispatch.cpp", "src/table.cpp"], include_dirs=["src"], language="c++", depends=["src/engine.cpp", "src/eca_deg.hpp", "src/emath.hpp", "src/vmath.cpp"],
                 extra_compile_args=COMMON + ["-march=x86-64"], extra_link_args=["-fopenmp"])
 setup(ext_modules=cythonize([ext], language_level=3), cmdclass={"build_ext": BuildExt})

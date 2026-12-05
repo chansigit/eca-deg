@@ -13,6 +13,7 @@ namespace ed {
 #define ED_DECLARE(ns) \
     namespace ns {     \
     int run(const Matrix&, const Tests&, const Out&); \
+    void logfc(const float*, const float*, double*, int64_t); \
     }
 ED_DECLARE(k_sse2)
 ED_DECLARE(k_avx2)
@@ -24,9 +25,11 @@ namespace {
 struct Variant {
     const char* name;
     RunFn fn;
+    LogfcFn logfc;
 };
-const Variant VARIANTS[] = {{"sse2", k_sse2::run},     {"avx2", k_avx2::run},    {"znver2", k_znver2::run},
-                            {"avx512", k_avx512::run}, {"znver4", k_znver4::run}};
+#define ED_VARIANT(name, ns) {name, ns::run, ns::logfc}
+const Variant VARIANTS[] = {ED_VARIANT("sse2", k_sse2), ED_VARIANT("avx2", k_avx2), ED_VARIANT("znver2", k_znver2),
+                            ED_VARIANT("avx512", k_avx512), ED_VARIANT("znver4", k_znver4)};
 
 const Variant* runnable(const char* name) {
     __builtin_cpu_init();
@@ -62,6 +65,8 @@ const Variant* choose() {
 
 // Chosen per call, so a test can switch ECA_DEG_ARCH between calls.
 const char* kernel_name() { return choose()->name; }
+
+LogfcFn logfc_fn() { return choose()->logfc; }
 
 void run(const Matrix& m, const Tests& t, const Out& o) {
     const int err = choose()->fn(m, t, o);
