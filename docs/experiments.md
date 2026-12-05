@@ -295,6 +295,34 @@ Scripts in the run directory: `pcfat.sh` (Fat counters), `percnt.sh` (K562 count
 `k562ab.sh` (phase times, alternated), `cwab.sh` (count weights), `hb/` and `hb2/` (the histogram benchmarks,
 `mk.py` writes their data), `rome_ab*.sh` (4-CPU Rome jobs).
 
+## Without a transpose (12-05, prototype, dropped)
+
+Question (owner, 12-05): can the CPU leave the GPU behind? The copy is a transpose, so the idea was to drop it for
+every group vs the rest, where a value's rank depends only on its gene and level. Pass H counts every (gene, level)
+over the rows in storage order (a table of gene << 10 | level, 8,563 x 1,024 for K562, 35 MB), the counts give each
+gene's rank weights and tie sum, and pass R reads the rows in group order and adds W[gene][level] to the group's
+per-gene sums, with the level sum and the nonzero count packed in a second word; at a group's end the z of every
+gene. No transpose, no stream, no pass 0. Standalone C++ (`gmds/gmds.cpp`, `gmds3.cpp` in the run directory), z
+the same bytes as eca-deg's (checked against `wilcoxon()` at 4 threads; 1 and 4 threads, every block count alike).
+
+Milan dev node (EPYC 7543P, 32 MB L3 per CCD), K562 vs the rest, two rounds each:
+
+| | 1 thread | 4 threads |
+|---|---|---|
+| eca-deg (main), same node and day | 7.2-7.9 s (pass 0 0.9-1.2, copy 4.4-5.2, count 1.8) | 2.0-2.1 s |
+| prototype, one table (35 MB) | 9.0-11.1 s (pass H 4.3-5.2, pass R 4.6-6.0) | 2.2-2.5 s |
+| gene blocks of the table: 2 / 4 / 8 (17 / 9 / 4.4 MB) | 9.1-10.8 / 10.2-10.9 / 11.0-11.5 s (pass H 4.9-6.4 s, pass R 4.2-5.4 s) | 2.6-3.2 s |
+| 4 threads each counting a slice of the genes into one table (no per-thread tables) | | 2.9-4.1 s |
+
+Dropped. Each pass costs about what the copy does, 13-16 cycles per value: a scattered read-modify-write per value
+into a table outside L1 is as dear as the copy's scattered store, and blocks that fit the table into L3 (4.4 MB)
+did not make it cheaper, only added row visits. So the transpose stays: it pays one scattered pass to make every
+later step work on L1-sized tables (a gene's histogram, its weights, the groups' walks).
+
+Where a whole Rome node (EPYC 7502, 32 threads, input interleaved; job 54799927) spends K562 vs the rest: 0.32 s,
+pass 0 0.048 s (4.5 GB of indices, 94 GB/s), copy 0.200 s (9 GB read and 2.2 GB written, 67 GB/s with the
+write's read for ownership), count 0.071 s. Every phase runs 25-28 times faster than at 1 thread.
+
 ## Small inputs (zoom-in sized calls)
 
 Fat's rows subsampled to n cells (seed 0), clustering r1.0's globals and locals (clusters with at least 3 cells:
