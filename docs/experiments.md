@@ -243,6 +243,19 @@ Scripts in the run directory: `pcfat.sh` (Fat counters), `percnt.sh` (K562 count
 `k562ab.sh` (phase times, alternated), `cwab.sh` (count weights), `hb/` and `hb2/` (the histogram benchmarks,
 `mk.py` writes their data), `rome_ab*.sh` (4-CPU Rome jobs).
 
+## Around the engine (Python)
+
+At many threads the engine's time shrinks and what runs on one thread around it does not. Zen 4 dev node, K562,
+one call split into the engine's phases, the rest of `wilcoxon()` and `table(top_n=50)` (`split.py` in the run
+directory): OVR at 1 / 2 / 4 threads, engine 5.82 / 2.97 / 1.52 s, the rest of `wilcoxon()` 0.09-0.11 s at every
+thread count, the table 0.45 / 0.23 / 0.12 s (it is threaded; its first call 0.30 at 4 threads). At 24 threads the
+engine takes about 0.3 s, so a serial 0.1 s would be a quarter of the call.
+
+| Experiment | Result | Verdict | Why |
+|---|---|---|---|
+| Where `wilcoxon()` spends it (cProfile, K562 OVR) | a Python loop over the 2,058 groups (each group's joint groups as ranges: `argsort` slices, `np.diff`, `np.r_`, `np.stack`), about 0.1 s; `np.unique` over the rows for the joint groups, 0.05 s | diagnosis | per-group numpy calls cost microseconds each |
+| The ranges of every group at once (a range starts where the group changes or the joint index jumps; runs per group by `bincount`); one grouping's joint groups by a `bincount`-style renumbering instead of `np.unique` | `wilcoxon()` without the engine (`wraptime.py`: run_engine replaced by a no-op), session node, 2 x 5 runs alternated: K562 OVR 0.143-0.202 → 0.009-0.015 s, OVO 0.150-0.235 → 0.021 s; Fat both clusterings unchanged (0.020-0.022 s; two groupings keep `np.unique`). Same bytes: K562 OVR and OVO, Fat both and one clustering at 16 threads; tests | kept | — |
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |

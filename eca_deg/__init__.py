@@ -81,6 +81,14 @@ def _joint(cols):
     """Joint groups of the columns' codes: the distinct rows with some code >= 0, in lexicographic order (one column:
     its non-empty groups in order). Returns their codes (J x K) and each row's joint group (-1: in no grouping)."""
     n, K = cols.shape
+    if K == 1:  # the non-empty groups in order, without sorting the rows
+        c = cols[:, 0]
+        inc = c >= 0
+        used = np.zeros(int(c.max(initial=-1)) + 1, bool)
+        used[c[inc]] = True
+        jcodes = np.full(n, -1, np.int32)
+        jcodes[inc] = (np.cumsum(used) - 1)[c[inc]]
+        return np.flatnonzero(used).astype(np.int64).reshape(-1, 1), jcodes
     inc = (cols >= 0).any(axis=1)
     sub = cols[inc].astype(np.int64) + 1  # 0 = not in that grouping
     key, first = np.zeros(sub.shape[0], np.int64), np.zeros(0, np.int64)
@@ -136,7 +144,7 @@ def wilcoxon(
     joint, jcodes = _joint(cols)
 
     # clusters (the joint groups of each non-empty group of each grouping), and per grouping its comparisons
-    cls, gr_ptr, target, rest, gr_rest, jobs, gr_job, n1, n2, spans = [], [0], [], [], [0], [], [0], [], [], []
+    runs, n_runs, gr_ptr, target, rest, gr_rest, jobs, gr_job, n1, n2, spans = [], [], [0], [], [], [0], [], [0], [], [], []
     for kk in range(K):
         col, jk = cols[:, kk], joint[:, kk]
         nk = int(col.max()) + 1 if col.size else 0
@@ -144,12 +152,17 @@ def wilcoxon(
         order = np.argsort(jk, kind="stable")
         bounds = np.searchsorted(jk[order], np.arange(nk + 1))
         gid = np.full(nk, -1, np.int64)
-        for g in np.flatnonzero(sizes):  # its joint groups as ranges of adjacent ones, [lo, hi) pairs
-            gid[g] = len(cls)
-            m = order[bounds[g] : bounds[g + 1]]
-            cut = np.flatnonzero(np.diff(m) != 1) + 1
-            cls.append(np.stack([m[np.r_[0, cut]], m[np.r_[cut - 1, m.size - 1]] + 1], axis=1).ravel())
-        gr_ptr.append(len(cls))
+        present = np.flatnonzero(sizes)
+        gid[present] = gr_ptr[-1] + np.arange(present.size)
+        # each non-empty group's joint groups as ranges of adjacent ones, [lo, hi) pairs: a range starts where the
+        # group changes or the joint index jumps
+        sel = order[bounds[0] :]
+        grp = jk[sel]
+        start = np.flatnonzero(np.r_[sel.size > 0, (grp[1:] != grp[:-1]) | (np.diff(sel) != 1)])
+        end = np.r_[start[1:], sel.size]
+        runs.append(np.stack([sel[start], sel[end - 1] + 1], axis=1).ravel())
+        n_runs.append(np.bincount(grp[start], minlength=nk)[present])
+        gr_ptr.append(gr_ptr[-1] + present.size)
         total = int(sizes.sum())
         comps = comparisons[kk]
         comps = [(int(g), None) for g in np.flatnonzero(sizes)] if comps is None else list(comps)
@@ -183,7 +196,9 @@ def wilcoxon(
         ptr[1:] = np.cumsum([len(x) // per for x in lists])
         return ptr, np.asarray([x for xs in lists for x in xs], np.int32)
 
-    cl_ptr, cl_run = flat(cls, 2)
+    cl_ptr = np.zeros(gr_ptr[-1] + 1, np.int64)
+    np.cumsum(np.concatenate(n_runs), out=cl_ptr[1:])
+    cl_run = np.concatenate(runs).astype(np.int32)
     ref_ptr, ref_idx = flat([r for r, _ in jobs])
     cmp_ptr, cmp_idx = flat([c for _, c in jobs])
     arr = dict(
@@ -216,7 +231,7 @@ def wilcoxon(
         codes=_addr(jcodes),
         n_groups=int(joint.shape[0]),
         n_comp=C,
-        n_clusters=len(cls),
+        n_clusters=gr_ptr[-1],
         n_groupings=K,
         tie_correct=bool(tie_correct),
         levels_per_unit=float(levels_per_unit),
