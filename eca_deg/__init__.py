@@ -134,6 +134,10 @@ def _joint(cols):
     n, K = cols.shape
     if K == 1:  # the non-empty groups in order, without sorting the rows
         c = cols[:, 0]
+        if c.size and c.min() >= 0:
+            cnt = np.bincount(c)
+            if cnt.all():  # no cell excluded and no group empty: the groups are the joint groups
+                return np.arange(cnt.size, dtype=np.int64).reshape(-1, 1), np.ascontiguousarray(c, dtype=np.int32)
         inc = c >= 0
         used = np.zeros(int(c.max(initial=-1)) + 1, bool)
         used[c[inc]] = True
@@ -197,7 +201,8 @@ def wilcoxon(
         raise ValueError(f"codes must have one entry (or row) per row of X ({mat['n_rows']})")
     if cols.size and cols.dtype.kind not in "iu":
         raise ValueError("codes must be integers")
-    if cols.size and (cols.min() < -1 or cols.max() >= 2**31 - 1):
+    cmin = int(cols.min()) if cols.size else 0
+    if cols.size and (cmin < -1 or cols.max() >= 2**31 - 1):
         raise ValueError("codes must be >= -1 and below 2^31 - 1")
     if cols.dtype.kind == "u":  # -1 below needs a signed type
         cols = cols.astype(np.int64)
@@ -222,7 +227,7 @@ def wilcoxon(
     for kk in range(K):
         col, jk = cols[:, kk], joint[:, kk]
         nk = int(col.max()) + 1 if col.size else 0
-        sizes = np.bincount(col[col >= 0], minlength=nk).astype(np.int64)
+        sizes = np.bincount(col if cmin >= 0 else col[col >= 0], minlength=nk).astype(np.int64)
         order = np.argsort(jk, kind="stable")
         bounds = np.searchsorted(jk[order], np.arange(nk + 1))
         gid = np.full(nk, -1, np.int64)
@@ -239,10 +244,24 @@ def wilcoxon(
         gr_ptr.append(gr_ptr[-1] + present.size)
         total = int(sizes.sum())
         comps = comparisons[kk]
-        comps = [(int(g), None) for g in np.flatnonzero(sizes)] if comps is None else list(comps)
         where = f"grouping {kk}, comparison" if many else "comparison"
-        spans.append((len(target), len(target) + len(comps), comps))
         sets, seen = {}, {}  # seen: a reference as given -> its groups, their cells, their cluster ids
+        if comps is None:  # every non-empty group against the rest: arrays, no step per comparison
+            g_all = np.flatnonzero(sizes)
+            comps = [(g, None) for g in g_all.tolist()]
+            ci0 = len(target)
+            spans.append((ci0, ci0 + len(comps), comps))
+            n_ref = total - sizes[g_all]
+            if n_ref.size and n_ref.min() == 0:
+                raise ValueError(f"{where} {int(np.argmin(n_ref))}: the reference has no cells")
+            target += gid[g_all].tolist()
+            n1 += sizes[g_all].tolist()
+            n2 += n_ref.tolist()
+            rest += range(ci0, ci0 + len(comps))
+            comps = ()
+        else:
+            comps = list(comps)
+            spans.append((len(target), len(target) + len(comps), comps))
         sz, gi = sizes.tolist(), gid.tolist()  # Python ints: thousands of comparisons, no numpy scalars per step
         for i, (g, ref) in enumerate(comps):
             g = operator.index(g)

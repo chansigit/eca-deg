@@ -302,8 +302,13 @@ So at a whole node the copy waits on memory latency under load, which more rows'
 threads the same depth costs (Zen 4 dev node, write prefetch on: K562 OVR copy 3.03 s at 8 lines, 3.10 at 12, 3.18
 at 16; 4 threads 0.807 / 0.811 / 0.833; Fat 0.18 / 0.18 / 0.19. Milan: within its noise, Fat worse at 16. Rome,
 16 cores of a shared node: K562 OVR copy at 8 / 12 / 16 lines 3.19-3.21 / 3.40-3.41 / 3.62-3.63 s at 1 thread,
-0.445-0.450 / 0.48 / 0.51 at 8, 0.28-0.30 / 0.29-0.31 / 0.31-0.32 at 16; Fat at 8 threads 0.11 / 0.12 / 0.13). The
-default stays at 8 lines until a whole Rome node shows whether 16 pays there too.
+0.445-0.450 / 0.48 / 0.51 at 8, 0.28-0.30 / 0.29-0.31 / 0.31-0.32 at 16; Fat at 8 threads 0.11 / 0.12 / 0.13).
+A whole Rome node (EPYC 7502, 32 cores, exclusive, job 54841204, `pwx/job_rome_ps2.sh`, 2-3 rounds alternated) does not want 16 lines at any thread count: K562 OVR copy at 1 / 8 / 32
+threads, write prefetch on, 8 lines 3.19-3.20 / 0.426 / 0.178 s, 12 lines 3.39-3.40 / 0.451 / 0.186-0.187, 16 lines
+3.61-3.63 / 0.481 / 0.188-0.189 (without the write prefetch 3.54 / 0.484 / 0.200-0.201); Fat at 8 threads
+0.106-0.107 / 0.114 / 0.121-0.123 s. Fat at 32 threads copies in either 0.047-0.048 or 0.071-0.079 s in every
+setting (two modes, not the setting). So the default stays at 8 lines; 16 pays only on Sapphire Rapids at 32-64
+threads.
 
 Against the GPU (L40S node, K562 vs the rest, the same top-50 table): from device memory the engine takes 0.18 s,
 0.20-0.23 s with the table; from host memory 0.6-0.9 s. This node at 64 threads with both prefetches: 0.18 s, with
@@ -403,6 +408,7 @@ engine takes about 0.3 s, so a serial 0.1 s would be a quarter of the call.
 | Where `wilcoxon()` spends it (cProfile, K562 OVR) | a Python loop over the 2,058 groups (each group's joint groups as ranges: `argsort` slices, `np.diff`, `np.r_`, `np.stack`), about 0.1 s; `np.unique` over the rows for the joint groups, 0.05 s | diagnosis | per-group numpy calls cost microseconds each |
 | The ranges of every group at once (a range starts where the group changes or the joint index jumps; runs per group by `bincount`); one grouping's joint groups by a `bincount`-style renumbering instead of `np.unique` | `wilcoxon()` without the engine (`wraptime.py`: run_engine replaced by a no-op), session node, 2 x 5 runs alternated: K562 OVR 0.143-0.202 → 0.009-0.015 s, OVO 0.150-0.235 → 0.021 s; Fat both clusterings unchanged (0.020-0.022 s; two groupings keep `np.unique`). Same bytes: K562 OVR and OVO, Fat both and one clustering at 16 threads; tests | kept | — |
 | Per comparison, Python ints instead of numpy scalars (`sizes` and the cluster ids as lists), and a reference's groups, cells and cluster ids worked out once per distinct reference (12-05) | `wilcoxon()` without the engine (`pyov/pyonly.py`), session node: K562 OVR 9.8-10.0 → 8.3-8.4 ms, vs the control (2,057 comparisons against one group) 21.1 → 8.7 ms; tests | kept | at 64 threads the engine takes 0.18 s (Sapphire Rapids, below), so 12 ms is 7 %; left: `_joint`, 4 ms of boolean indexing over the 310 k rows |
+| The default comparisons (every group vs the rest) built from arrays, without a step per comparison; one grouping with no cell excluded and no group empty uses the codes as the joint groups (no remapping); group sizes counted without a mask when no cell is excluded (12-05) | same arguments to the engine (14 hashes on random data with and without excluded cells, an empty group, vs the rest, one reference, a reference set, two groupings; tests). Without the engine, K562's codes, session node, 3 rounds alternated: vs the rest 8.2-9.5 → 4.0-4.5 ms, vs the control 8.6-9.9 → 5.6-6.1 ms | kept | 2,058 comparisons were 8,000 list appends and a remapping of 310 k codes that was the identity; a call at 64 threads takes 0.18 s |
 
 ## Result table (src/table.cpp, Result.table)
 
