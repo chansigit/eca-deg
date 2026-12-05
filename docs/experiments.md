@@ -68,6 +68,7 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 | Ablation, timing only (wrong output): every store into the stream goes to the same 4 KB (`s[f & 2047]`, stream zeroed so counting stays in range) | 1 thread, 2 rounds alternated. Zen 4 dev node: Fat copy 0.71-0.72 → 0.43 s (−40 %), K562 OVR 3.55 → 2.36-2.39 s (−33 %). Rome plane node: Fat 0.82 → 0.47-0.49 s (−42 %), K562 5.05-5.12 → 2.9-3.6 s | diagnosis | a third to 40 % of the copy is the stores: a block has 600 (K562) to 3,600 (Fat) write heads, one 64-byte line each, more than the 32 KB L1 holds next to the read streams, so a store often finds its line gone to L2. Smaller blocks would fit the heads only at about 18 values per row and block on Fat |
 | Prefetch for writing (`prefetchw`) the stream lines of the 8 values D positions ahead, when those 8 are still in the row's block (else none) | same bytes (Fat; tests). Zen 4 dev node, 1 thread, 2 + 2 rounds alternated: Fat copy 0.71-0.72 → D 8: 0.70-0.71, D 16: 0.67-0.68, D 32: 0.645-0.658, D 48: 0.654-0.665, D 64: 0.67 s; K562 OVR copy 3.42-3.50 → 3.37-3.42 / 3.27 / 3.13-3.20 / 3.23 / 3.26 s. Rome wall times too noisy that hour (load 18; one K562 run 21.5 s); Rome counters, 2 runs each, K562 OVR copy: cycles 12.9-13.0 → D 32: 11.8-12.0 G, D 64: 11.9 G (−8 %), instructions 14.5-14.7 → 18.8 / 18.3 G | kept, D = 32 (`ED_PW`) | the stores' L2 trips now overlap; 27 % more instructions are free while the loop waits on memory. It wins back about a quarter of what the ablation above showed. A segment's last 32 values get no prefetch |
 
+| Sub-blocks within a block (12-05, `cpu-subblock`, `ECA_DEG_SBG`/`ECA_DEG_RB`): batches of RB rows taken through the block's genes in SBG-gene parts in turn, so a part's write heads (143 of K562's 570 at SBG 143) stay in L1 while the batch's segments stay in L2 (the row data still read once) | same bytes (every setting; tests with SBG 3/5/17). Milan dev node (EPYC 7543P), K562 OVR, 1 thread, one process, 3 rounds alternated: copy off 4.22-4.78 s; 2 parts (SBG 285) 4.19-4.74; 4 parts 4.48-5.15 (RB 32), 4.63-4.82 (RB 64), 4.65-4.83 (RB 16); 8 parts 5.22-5.38 | dropped | no gain with 2 parts, losses with more: fewer write heads in L1 do not make the stores cheaper. What the store ablation removed was likely the stream's new lines (the block's stream is 150 MB, so each head's next line is a read-for-ownership from memory whatever the number of heads); each extra part adds a row segment start (cursor, bounds, a short vector loop) |
 Cost of the copy at 1 thread before the branch-free level: about 5 ns per stored value on the shared plane node
 (K562 5.9 s for 1.12 G), 3.8 ns on the quiet Zen 4 node (4.3 s). A timer-sampled perf profile (Zen 4 dev node, no
 hardware counters there) puts 43 % of the copy loop's samples just after the store into the stream and 10 % on the
@@ -82,6 +83,7 @@ counts indices, takes 0.8 ns per value against the copy's 3.6 ns before the vect
 | Experiment | Result | Verdict | Why |
 |---|---|---|---|
 | Each row checked strictly increasing in one vector loop first, then only its first and last index against the range; the counting loop has no checks (9ede070) | K562 1 thread: 1.46 → 1.34 s (alternated twice); Fat 0.30 → 0.25 s | kept | the per-value range and order branches leave the counting loop |
+| Pass 0's counts in 16-bit counters (half the table: K562's 8,563 genes in 17 KB, inside L1 next to the index stream; added to the 32-bit counts every 65,534 rows) and/or the row PF positions ahead prefetched as in the copy (`ECA_DEG_P0`, 12-05) | same bytes (K562 OVR, Fat round, 1 and 4 threads; tests). Milan dev node, 3 rounds alternated, pass 0: K562 1 thread off 0.88-1.19 s, u16 0.96-1.02, prefetch 0.81-0.97, both 0.82-0.88; 4 threads 0.26-0.27 / 0.26-0.31 / 0.24-0.27 / 0.24-0.26; Fat 1 thread 0.20-0.24 / 0.20-0.24 / 0.19-0.23 / 0.19-0.23 | dropped | inside the noise: the counts already stay in L1 enough, and each 14 KB row is long enough for the hardware prefetcher; at most 0.05-0.1 s of K562's 6.5-7.5 s |
 
 ## Count phase (the per-gene kernel)
 
@@ -91,6 +93,7 @@ counts indices, takes 0.8 ns per value against the copy's 3.6 ns before the vect
 | Weight of a level step against an entry step in the choice, `COUNT_WEIGHT`/8 | count (r1.0 / r2.0): 1/8 0.86/1.27 s, 2/8 0.77/1.11, 4/8 0.82/1.19, 8/8 1.13/1.81, 16/8 2.01/2.38 | kept 2/8 | a vectorized level step is about a quarter of a scalar entry step; tuned on Rome only |
 | Reference-set jobs: one walk over the target's entries adds U, nonzero count, level sum and its level histogram; tie term updated from that histogram with int64 differences when N < 2^21 (7198d3d) | K562 OVO 1 thread: count about 8.0 → 3.7 s (total 18.3 → 12.6 s together with the block-size change) | kept | was two walks plus 128-bit tie arithmetic per comparison; 2,057 comparisons against one control repeat this per gene |
 | Tie term added while walking: a level's t^3 - t grows by 3x(x + 1) when its pooled count goes from x to x + 1, so the second walk only clears the target's counts (no cubes per value); N < 2^21 | Zen 4 dev node, 1 thread, 3 rounds alternated: K562 OVO count 4.58 → 2.87 s (total 9.87 → 8.15 s); Fat locals count 0.45/0.64 → 0.45/0.63 s | kept | an integer identity, same bytes; Fat's locals mostly take the counting kernel, which this does not touch |
+| Epoch-tagged level counts for the reference-set walks (12-05, `ECA_DEG_EPOCH`): each level's count carries the job number in its upper 32 bits (`hs[l] = ep << 32 \| count`, reset only when the number wraps), a count from an older job reads as 0, so the clearing walk goes | same bytes (K562 OVO hash identical). Milan dev node (EPYC 7543P), K562 OVO, one process, 3 rounds alternated: 1 thread count 2.49-2.50 → 4.84-5.08 s, 4 threads 0.64-0.65 → 1.24-1.25 s | dropped | twice as slow: the clearing walk is a cheap store per entry, while the epoch adds to every walking step a 64-bit load, a compare and a select on a table twice as wide; the walk is bound by that dependent read-modify-write, not by the number of passes |
 | Profile of the count phase, Rome counters (cycles sampled per instruction), K562 OVR, 1 thread: 6.2 G cycles in all | 39 % the comparisons' walks (`u2 += w[l]` per entry), 29 % the gene's histogram (`h[s[e]]++`), 16 % on the z-score's divisions and square root, 6.5 % the gene's highest level (a pass over the stream) | diagnosis | about 5.5 cycles per stored value over all steps; no single step is large |
 | z-scores of a gene in one loop after its comparisons: `put` keeps the numerator, n_a n_r q and 3N(N−1) per comparison, then one (vectorized) loop divides, takes the roots and divides, so the chains of different comparisons overlap; same operations, same bytes | same bytes (Fat; tests). Zen 4 dev node, 1 thread, 3 rounds alternated: K562 OVR count 1.657-1.662 → 1.680-1.688 s (+1.4 %), Fat count 0.508-0.516 → 0.510-0.517 s. Rome counters, 2 runs each, K562 OVR count cycles 6.29-6.30 → 7.32 / 6.18 G | dropped | no gain: the 16 % on the divisions was sampling skid, or the out-of-order core already overlapped one comparison's z with the next comparison's walk; the extra stores of three doubles per comparison cost a little |
 | Two histograms in turn for the gene's histogram (`h[s[e]]++`, `h2[s[e+1]]++`, added at the end), so a run of equal levels does not wait on one counter | same bytes (Fat; tests). Zen 4 dev node, 1 thread, 3 rounds alternated: K562 OVR count 1.656-1.663 → 1.661-1.662 s, Fat 0.511-0.517 → 0.512-0.522 s. Rome counters, 2 runs each: K562 OVR count cycles 6.30-6.32 → 6.19 G (−2 %), instructions −10 % | dropped | runs of equal levels are rare in a gene's stream (groups of cells in turn, values spread by the library sizes), so there was little waiting to remove |
@@ -291,6 +294,27 @@ Fat r1.0 both views; K562 OVR and OVO) and the tests passed with every build for
 Scripts in the run directory: `pcfat.sh` (Fat counters), `percnt.sh` (K562 counters, `TASK=ovo`), `fatab.sh` and
 `k562ab.sh` (phase times, alternated), `cwab.sh` (count weights), `hb/` and `hb2/` (the histogram benchmarks,
 `mk.py` writes their data), `rome_ab*.sh` (4-CPU Rome jobs).
+
+## Small inputs (zoom-in sized calls)
+
+Fat's rows subsampled to n cells (seed 0), clustering r1.0's globals and locals (clusters with at least 3 cells:
+52-56 comparisons), 1 thread, `wilcoxon` + `table(top_n=50)`, median of 15 calls; plane-like shared node (load
+27-37), so rough (`small.py`, `small_lpu.py` in the run directory, 12-05).
+
+| n cells (stored values) | wilcoxon | of it: pass 0 / copy / count | table |
+|---|---|---|---|
+| 1,000 (3.1 M) | 251 ms | 4 / 21 / 208 ms | 15 ms |
+| 3,000 (9.1 M) | 378 ms | 11 / 72 / 303 ms | 13 ms |
+| 10,000 (30 M) | 646 ms | 40 / 198 / 392 ms | 12 ms |
+| 30,000 (91 M) | 1,246 ms | 115 / 476 / 810 ms | 26 ms |
+
+At 1,000 cells the count costs 68 ns per stored value against 4.6 ns on the whole of Fat: a fixed cost per gene and
+comparison. Diagnosis at n = 1,000 (24,790 genes with entries, median 40 entries): globals alone count 0.044 s, with
+the 28 locals 0.205 s, so about 230 ns per gene and reference-set job. Fewer levels (`levels_per_unit` 10 instead of
+100, walking forced) take the count 0.228 → 0.166 s: the per-job level loops (the references' weights, tie sum and
+clearing, each over the gene's levels) are about a quarter of it, the rest is per-job and per-comparison overhead
+(the walks' setup, `put`). Not pursued: a 1,000-cell lineage costs a quarter of a second, small against the agent
+turns of the same round.
 
 ## Around the engine (Python)
 
