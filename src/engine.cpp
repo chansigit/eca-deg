@@ -195,6 +195,11 @@ struct Ctx {
     const int32_t* hi;
     const uint8_t* one;   // per grouping: all its clusters are single runs
     const int32_t* gcl;   // [grouping * groups + group]: the group's cluster in that grouping, or n_clusters
+    // the choice of walking or counting, per grouping k: walking costs 2 len (if it has comparisons against the rest)
+    // + sum over clusters of mult * stored + wlp * levels; counting 2 len + clp * levels
+    const int64_t* mult;  // per cluster: 1 per job it is a reference of, f per job comparison it is the target of
+    const int64_t* wlp;
+    const int64_t* clp;
     bool tie;
     bool small;  // N < 2^21: every tie sum fits in int64
     bool tiny;   // N < 2^17: every tie sum is an integer below 2^53, exact in doubles in any order
@@ -542,6 +547,23 @@ bool gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
         S.cls[q] = S.cnz[q] = S.cst[q] = 0;
     }
     for (int64_t k = 0; k < t.n_groupings; ++k) {  // per cluster, from its groups
+        if (c.one[k]) {  // a range of groups each: in registers (the scatter below waits on its own stores here)
+            for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q) {
+                int32_t tq = 1;
+                int64_t a = 0, b = 0, n = 0;
+                for (int32_t g = c.lo[q]; g < c.hi[q]; ++g) {
+                    tq = tq > S.gm[g] + 1 ? tq : S.gm[g] + 1;
+                    a += S.gs[g];
+                    b += S.gz[g];
+                    n += S.gn[g];
+                }
+                S.top[q] = tq;
+                S.cls[q] = a;
+                S.cnz[q] = b;
+                S.cst[q] = n;
+            }
+            continue;
+        }
         const int32_t* gc = c.gcl + k * G;
         for (int64_t g = 0; g < G; ++g) {
             const int32_t q = gc[g];
@@ -557,26 +579,13 @@ bool gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u3
     for (int32_t k = 0; k < t.n_groupings && ok; ++k) {
         int mode = c.mode;
         if (mode == 0) {  // entry steps against level steps, which vectorize: COUNT_WEIGHT / 8 of an entry step
-            const int64_t q0 = t.gr_ptr[k], nk = t.gr_ptr[k + 1] - q0, f = c.tie ? 2 : 1;
-            int64_t lenk = len;
-            if (c.uN[k] != c.N) {
-                lenk = 0;
-                for (int64_t q = q0; q < q0 + nk; ++q) lenk += S.cst[q];
+            int64_t lenk = 0, wk = 0;
+            for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q) {
+                lenk += S.cst[q];
+                wk += c.mult[q] * S.cst[q];
             }
-            int64_t walk = 0, count = 2 * lenk + nk * Lp;
-            if (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1]) {
-                walk += 2 * lenk + 2 * Lp;
-                count += nk * Lp + 2 * Lp + 2 * (t.gr_rest_ptr[k + 1] - t.gr_rest_ptr[k]) * Lp;
-            }
-            for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
-                for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) walk += S.cst[t.job_ref[m]];
-                walk += 2 * Lp;
-                count += (t.job_ref_ptr[jb + 1] - t.job_ref_ptr[jb] + 2) * Lp;
-                for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
-                    walk += f * S.cst[t.target[t.job_cmp[m]]];
-                    count += (f + 1) * Lp;
-                }
-            }
+            const int64_t walk = (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1] ? 2 * lenk : 0) + wk + c.wlp[k] * Lp;
+            const int64_t count = 2 * lenk + c.clp[k] * Lp;
             mode = count * (t.count_weight > 0 ? t.count_weight : COUNT_WEIGHT) < walk * 8 ? 2 : 1;
         }
         if (mode == 2)
@@ -742,9 +751,29 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
         for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q)
             for (int64_t m = t.cl_ptr[q]; m < t.cl_ptr[q + 1]; ++m)
                 for (int64_t g = t.cl_run[2 * m]; g < t.cl_run[2 * m + 1]; ++g) gcl[k * G + g] = static_cast<int32_t>(q);
+    Buf<int64_t> mult, wlp, clp;  // the cost model's terms (Ctx)
+    if (!mult.alloc(t.n_clusters, true) || !wlp.alloc(K, true) || !clp.alloc(K, true)) return E_MEMORY;
+    const int64_t f = t.tie_correct ? 2 : 1;
+    for (int64_t k = 0; k < K; ++k) {
+        const int64_t nk = t.gr_ptr[k + 1] - t.gr_ptr[k], nrest = t.gr_rest_ptr[k + 1] - t.gr_rest_ptr[k];
+        clp[k] = nk;
+        if (nrest) {
+            wlp[k] += 2;
+            clp[k] += nk + 2 + 2 * nrest;
+        }
+        for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
+            wlp[k] += 2;
+            clp[k] += t.job_ref_ptr[jb + 1] - t.job_ref_ptr[jb] + 2;
+            for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) mult[t.job_ref[m]] += 1;
+            for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
+                mult[t.target[t.job_cmp[m]]] += f;
+                clp[k] += f + 1;
+            }
+        }
+    }
     Scratch* scratch = new (std::nothrow) Scratch[T];
     if (!scratch) return E_MEMORY;
-    const Ctx ctx{&t, &o, N, C, csize.p, uN.p, clo.p, chi.p, one.p, gcl.p, t.tie_correct, N < (int64_t(1) << 21), N < (int64_t(1) << 17), lpu, t.mode};
+    const Ctx ctx{&t, &o, N, C, csize.p, uN.p, clo.p, chi.p, one.p, gcl.p, mult.p, wlp.p, clp.p, t.tie_correct, N < (int64_t(1) << 21), N < (int64_t(1) << 17), lpu, t.mode};
 
     const int64_t PF = t.prefetch_rows > 0 ? t.prefetch_rows : ED_PF, PL = t.prefetch_lines > 0 ? t.prefetch_lines : ED_PL;
     for (int64_t ib = 0; ib < nb && !err; ++ib) {
