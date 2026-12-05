@@ -161,7 +161,7 @@ inline u32 level_of(double x, double lpu, int& err) {
 #ifndef ED_PL
 #define ED_PL 8
 #endif
-#ifndef ED_PW  // the vector copy prefetches the stream lines of the values ED_PW positions ahead, for writing
+#ifndef ED_PW  // each store of the vector copy prefetches, for writing, its gene's stream ED_PW values further on
 #define ED_PW 32
 #endif
 
@@ -984,15 +984,16 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
 #ifdef ED_VW
                     // 8 at a time while the 8th is still in the block (indices rise within a row), then one by one
                     while (q + 8 <= b && static_cast<int64_t>(idx[q + 7]) < j1) {
-                        // a store whose line has left L1 waits for it; ask for the lines of 8 later stores now
-                        if (q + ED_PW + 8 <= b && static_cast<int64_t>(idx[q + ED_PW + 7]) < j1)
-                            for (int i = 0; i < 8; ++i)
-                                __builtin_prefetch(s + f[static_cast<int64_t>(idx[q + ED_PW + i]) - j0], 1, 3);
                         for (int h = 0; h < 8; h += ED_VW) {
                             const vi l = level_v(data + q + h, lpu, vminv);
                             vml = l > vml ? l : vml;
-                            for (int i = 0; i < ED_VW; ++i)
-                                s[f[static_cast<int64_t>(idx[q + h + i]) - j0]++] = static_cast<u16>(l[i]);
+                            for (int i = 0; i < ED_VW; ++i) {
+                                const u32 at = f[static_cast<int64_t>(idx[q + h + i]) - j0]++;
+                                s[at] = static_cast<u16>(l[i]);
+                                // a store whose line has left L1 waits for it: this gene's next line (the 32 values
+                                // after this one) is asked for now, from the address just computed
+                                __builtin_prefetch(s + at + ED_PW, 1, 3);
+                            }
                         }
                         q += 8;
                     }

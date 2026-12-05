@@ -69,6 +69,8 @@ Commit hashes are this repository's. Times are wall seconds of one call, from `E
 | Prefetch for writing (`prefetchw`) the stream lines of the 8 values D positions ahead, when those 8 are still in the row's block (else none) | same bytes (Fat; tests). Zen 4 dev node, 1 thread, 2 + 2 rounds alternated: Fat copy 0.71-0.72 → D 8: 0.70-0.71, D 16: 0.67-0.68, D 32: 0.645-0.658, D 48: 0.654-0.665, D 64: 0.67 s; K562 OVR copy 3.42-3.50 → 3.37-3.42 / 3.27 / 3.13-3.20 / 3.23 / 3.26 s. Rome wall times too noisy that hour (load 18; one K562 run 21.5 s); Rome counters, 2 runs each, K562 OVR copy: cycles 12.9-13.0 → D 32: 11.8-12.0 G, D 64: 11.9 G (−8 %), instructions 14.5-14.7 → 18.8 / 18.3 G | kept, D = 32 (`ED_PW`) | the stores' L2 trips now overlap; 27 % more instructions are free while the loop waits on memory. It wins back about a quarter of what the ablation above showed. A segment's last 32 values get no prefetch |
 
 | Sub-blocks within a block (12-05, `cpu-subblock`, `ECA_DEG_SBG`/`ECA_DEG_RB`): batches of RB rows taken through the block's genes in SBG-gene parts in turn, so a part's write heads (143 of K562's 570 at SBG 143) stay in L1 while the batch's segments stay in L2 (the row data still read once) | same bytes (every setting; tests with SBG 3/5/17). Milan dev node (EPYC 7543P), K562 OVR, 1 thread, one process, 3 rounds alternated: copy off 4.22-4.78 s; 2 parts (SBG 285) 4.19-4.74; 4 parts 4.48-5.15 (RB 32), 4.63-4.82 (RB 64), 4.65-4.83 (RB 16); 8 parts 5.22-5.38 | dropped | no gain with 2 parts, losses with more: fewer write heads in L1 do not make the stores cheaper. What the store ablation removed was likely the stream's new lines (the block's stream is 150 MB, so each head's next line is a read-for-ownership from memory whatever the number of heads); each extra part adds a row segment start (cursor, bounds, a short vector loop) |
+| Prefetch for writing from the store itself (12-05, `ECA_DEG_PWX`): each store prefetches its gene's stream `ED_PW` = 32 values on (the line after the one just written), instead of the lookahead that loaded the index and the write head of the value 32 positions ahead | same bytes (K562 OVR and OVO, Fat; every setting). Milan dev node, 3 rounds alternated: K562 OVR copy 1 thread 3.98-4.38 → 3.39-3.97 s, 4 threads 1.16-1.28 → 1.07-1.10; Fat 0.79-0.87 → 0.72-0.79 and 0.25-0.28 → 0.22-0.26 (a second job: K562 OVR 1 thread 4.63 → 3.72, 3 threads 1.65 → 1.42, OVO 4 threads 1.29 → 1.12). Zen 4 dev node (quiet): K562 OVR 3.209 → 3.108 s and 0.834 → 0.805; Fat 0.678 → 0.666 and 0.185 → 0.180. Two lines on (64 values): no better. No write prefetch at all: 3.50 / 0.914 s. Rome (16 cores of a shared node, job 54841344): K562 OVR copy 1 thread 3.56 → 3.19-3.21 s (call 6.65 → 6.29), 8 threads 0.51 → 0.445-0.450, 16 threads 0.316-0.322 → 0.283-0.297; Fat 8 threads 0.117-0.124 → 0.107-0.114. Sapphire Rapids, 64 threads: 0.116-0.118 → 0.109-0.112 s, with the row prefetch at 16 lines 0.106-0.110 → 0.095-0.098. The committed build against main (`ED_PW` a constant; separate processes alternated, Zen 4 dev node, `psm/ab_build.sh`): K562 OVR copy 1 thread 3.149-3.152 → 2.988-2.992 s (call 5.83 → 5.67), 4 threads 0.825 → 0.775-0.778 (1.53 → 1.48); tests | kept | the lookahead took four instructions per value (an index load, a write-head load, the address, the prefetch) and a branch per 8; the store's own address is already there, so the prefetch is one instruction, and it asks for each line about as early (32 values of that gene ahead) |
+| Each thread copying into a region of its own (12-05, `ECA_DEG_TM`): gene-major within the region, first touched by its thread and so on its NUMA node; the count gathers a gene's pieces, one per thread, into a buffer first | same bytes (K562 OVR 1/3/4 threads, OVO 4, Fat 3/4). Milan dev node (one NUMA node): copy unchanged, count +1-3 % (the gather). Sapphire Rapids, 64 threads over two sockets: 0.199-0.200 → 0.206-0.208 s; with both prefetches 0.176 → 0.184-0.190 s | dropped | the copy does not wait on remote writes (32 threads on one socket copy as fast as 32 over two, below); the gather only adds |
 Cost of the copy at 1 thread before the branch-free level: about 5 ns per stored value on the shared plane node
 (K562 5.9 s for 1.12 G), 3.8 ns on the quiet Zen 4 node (4.3 s). A timer-sampled perf profile (Zen 4 dev node, no
 hardware counters there) puts 43 % of the copy loop's samples just after the store into the stream and 10 % on the
@@ -263,6 +265,50 @@ balancing for the process (no hinting faults, no page or thread migration); `mbi
 leaves the process policy at default, and the balancing still moved 0.4-1 M pages of the matrix during the calls.
 `numactl --interleave=all` around the process, or the process confined to one domain, stays the advice.
 
+## A whole DDR5 node (Sapphire Rapids, 12-05)
+
+Owner's question (12-05): can the CPU alone beat the GPU? bigmem node sh04-01n16, 2 x Xeon Platinum 8462Y+ (32 cores
+each, two NUMA nodes per socket, 8 channels of DDR5-4800 per socket), the avx512 build, `numactl --interleave=all`,
+K562, 5 calls per setting after loading (job 54839178, `big/bigcpu.py` in the run directory). Engine = the
+`wilcoxon()` call; the table is `table(top_n=50)`.
+
+| Threads | pass 0 | copy | count | engine | top-50 table | in all |
+|---|---|---|---|---|---|---|
+| 1 | 0.83 | 3.98 | 1.48 | 6.30 s | 0.31 | 6.62 s |
+| 8 | 0.106 | 0.532 | 0.193 | 0.854 s | 0.042 | 0.896 s |
+| 16 | 0.054 | 0.30 | 0.100 | 0.48 s | 0.022 | 0.50 s |
+| 32 | 0.029 | 0.183 | 0.054 | 0.290 s | 0.012 | 0.302 s |
+| 48 | 0.022 | 0.140 | 0.041 | 0.227 s | 0.009 | 0.236 s |
+| 64 | 0.019 | 0.121 | 0.036 | 0.202 s | 0.007 | 0.209 s |
+
+Vs the control at 64 threads 0.216 + 0.007 s. From 1 thread to 64, the count runs 41x faster, pass 0 44x, the copy
+33x. About 0.02 s of a call is outside the engine's phases (the wrapper, freeing the 159 MB stream), at every thread
+count. Why the copy scales least (jobs 54839441 and 54839800, `pwx/ab_env4.py`/`ab_env5.py`, 3 rounds alternated in
+one process, same hashes throughout):
+
+- Not the sockets: 32 threads on one socket with its own memory copy in 0.179-0.181 s, 32 over both sockets
+  (interleaved) in 0.183 s.
+- Not the 512-bit clock: the avx2 build (`ECA_DEG_ARCH=avx2`) copies in 0.123 s against 0.122 at 64 threads, 0.193
+  against 0.186 at 32, and counts slower (0.040 against 0.037).
+- Not load imbalance: per block, the slowest of 64 chunks holds 0.7 % more entries than the mean (from the counts,
+  `imb/imb.py`).
+- Deeper row prefetch helps here: 16 lines per row (`ECA_DEG_PL`) copy 0.122 → 0.106-0.110 s; 24 lines 0.117-0.119;
+  rows further ahead (`ECA_DEG_PF` 16) and blocks of 2^26 change nothing; blocks of 2^28 copy in 0.105-0.108 but
+  the call takes 0.211-0.217 s against 0.195-0.198 (a 512 MB stream faulted in and unmapped in every call).
+- With the write prefetch from the store (copy table above) as well: 64 threads 0.202-0.204 → 0.177-0.180 s (copy
+  0.095-0.098), vs the control 0.213 → 0.187-0.188, 32 threads 0.293-0.294 → 0.255-0.256.
+
+So at a whole node the copy waits on memory latency under load, which more rows' lines in flight hide; at 1 and 4
+threads the same depth costs (Zen 4 dev node, write prefetch on: K562 OVR copy 3.03 s at 8 lines, 3.10 at 12, 3.18
+at 16; 4 threads 0.807 / 0.811 / 0.833; Fat 0.18 / 0.18 / 0.19. Milan: within its noise, Fat worse at 16. Rome,
+16 cores of a shared node: K562 OVR copy at 8 / 12 / 16 lines 3.19-3.21 / 3.40-3.41 / 3.62-3.63 s at 1 thread,
+0.445-0.450 / 0.48 / 0.51 at 8, 0.28-0.30 / 0.29-0.31 / 0.31-0.32 at 16; Fat at 8 threads 0.11 / 0.12 / 0.13). The
+default stays at 8 lines until a whole Rome node shows whether 16 pays there too.
+
+Against the GPU (L40S node, K562 vs the rest, the same top-50 table): from device memory the engine takes 0.18 s,
+0.20-0.23 s with the table; from host memory 0.6-0.9 s. This node at 64 threads with both prefetches: 0.18 s, with
+the table 0.185 s.
+
 ## Count phase, second round (level ranges, per-group sums, two clusterings)
 
 After the first round the count phase of an MSP round (Fat both clusterings, globals and locals, one call) was still
@@ -356,6 +402,7 @@ engine takes about 0.3 s, so a serial 0.1 s would be a quarter of the call.
 |---|---|---|---|
 | Where `wilcoxon()` spends it (cProfile, K562 OVR) | a Python loop over the 2,058 groups (each group's joint groups as ranges: `argsort` slices, `np.diff`, `np.r_`, `np.stack`), about 0.1 s; `np.unique` over the rows for the joint groups, 0.05 s | diagnosis | per-group numpy calls cost microseconds each |
 | The ranges of every group at once (a range starts where the group changes or the joint index jumps; runs per group by `bincount`); one grouping's joint groups by a `bincount`-style renumbering instead of `np.unique` | `wilcoxon()` without the engine (`wraptime.py`: run_engine replaced by a no-op), session node, 2 x 5 runs alternated: K562 OVR 0.143-0.202 → 0.009-0.015 s, OVO 0.150-0.235 → 0.021 s; Fat both clusterings unchanged (0.020-0.022 s; two groupings keep `np.unique`). Same bytes: K562 OVR and OVO, Fat both and one clustering at 16 threads; tests | kept | — |
+| Per comparison, Python ints instead of numpy scalars (`sizes` and the cluster ids as lists), and a reference's groups, cells and cluster ids worked out once per distinct reference (12-05) | `wilcoxon()` without the engine (`pyov/pyonly.py`), session node: K562 OVR 9.8-10.0 → 8.3-8.4 ms, vs the control (2,057 comparisons against one group) 21.1 → 8.7 ms; tests | kept | at 64 threads the engine takes 0.18 s (Sapphire Rapids, below), so 12 ms is 7 %; left: `_joint`, 4 ms of boolean indexing over the 310 k rows |
 
 ## Result table (src/table.cpp, Result.table)
 
