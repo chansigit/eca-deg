@@ -323,6 +323,24 @@ Layout 0.59 s -> 0.12 s: tiles keep every SM busy (one block per group left most
 few large groups) and global atomics into L2 beat zeroing and flushing a whole gene histogram per group. The upload
 now hides behind the packing, which is the cost left: 0.55 ns a value on 8 threads (4.4 ns per thread).
 
+Third version (job 54777620, RTX 2080 Ti, EPYC 7502P): the packing as the CPU copy's branch-free level (one loop
+the compiler vectorizes; a bad row, value or level only raises a flag, and the exact checks then name the error,
+nothing of that chunk goes up), the pinned buffers kept between calls (their allocation was 0.03 s a call), the
+caller's result pages touched by the host threads while the per-gene kernel runs.
+
+| Case | Threads | CPU | GPU total (2nd run) | pack | layout | per-gene kernel | download |
+|---|---|---|---|---|---|---|---|
+| K562 vs rest | 8 | 1.23 s | 0.80 s | 0.40 s | 0.117 s | 0.18 s | 0.044 s |
+| K562 vs control | 8 | 1.35 s | 0.71 s | 0.32 s | 0.117 s | 0.14 s | 0.044 s |
+| Fat, two clusterings | 8 | 0.37 s | 0.42-0.44 s | 0.07-0.11 s | 0.016 s | 0.26 s | 0.018 s |
+| K562 vs rest | 16 | 0.94 s | 0.82 s | 0.42 s | 0.117 s | 0.18 s | 0.045 s |
+| K562 vs control | 16 | 0.81 s | 0.75 s | 0.31 s | 0.117 s | 0.14 s | 0.046 s |
+| Fat, two clusterings | 16 | 0.44 s | 0.38-0.41 s | 0.065 s | 0.016 s | 0.26 s | 0.017 s |
+
+Packing 0.63 -> 0.40 s at 8 threads, but 16 threads pack no faster: about 18 GB move per K562 call (8 bytes read,
+4 written plus the write's read for ownership, per value) in 0.4 s, 45 GB/s, the memory of this node; download
+0.16 -> 0.045 s (the faults were the cost). Fat's per-gene kernel (0.26 s, 42,128 genes) is now its largest part.
+
 ## Ideas weighed and not tried
 
 | Idea | Why not |
