@@ -532,7 +532,9 @@ clone); explicit zeros in a CSR still take space in the copy and on the GPU (res
 rare).
 
 After the fixes (snapshot `rev1`), L40S (job 54834926): 37 tests passed on the card; K562 from device memory at 16
-threads, full table, vs rest 0.397 s (engine 0.212), vs control 0.379 s, as before (0.404 / 0.398 s).
+threads, full table, vs rest 0.397 s (engine 0.212), vs control 0.379 s, as before (0.404 / 0.398 s). CPU, Milan dev
+node (sh03-17n14), 4 threads, K562 CSR with the top-50 table, three alternating rounds before / after: vs rest
+2.16-2.17 / 2.12-2.17 s, vs control 2.31-2.39 / 2.31-2.37 s (`rev1/ab_k562.sh`).
 
 Codex's optimization ideas, to measure next: (1) the table's top k rows on the GPU, only C x k rows to the host
 (the dropped GPU table brought all 17.6 M down); (2) on cupyx input, counting while packing, or scattering from the
