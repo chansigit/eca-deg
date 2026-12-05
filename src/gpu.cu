@@ -971,6 +971,9 @@ void table(const TableIn& in, const TableOut& out) {
     if (C == 0 || k == 0 || m == 0) return;
     if (m >= (i64(1) << 31) / 2) throw std::invalid_argument("too many genes for the GPU table");
     std::lock_guard<std::mutex> lock(one_call);
+    const char* pe = std::getenv("ECA_DEG_PROFILE");
+    const bool prof = pe && *pe == '1';  // stage times to stderr (the stages then do not overlap)
+    double tp = now(), t_alloc = 0, t_comp = 0, t_touch = 0, t_down = 0;
     HBuf* hb = pinned;
     const i64 CH = i64(1) << 24;
     for (int b = 0; b < 2; ++b)
@@ -1019,8 +1022,13 @@ void table(const TableIn& in, const TableOut& out) {
     tmp.alloc(static_cast<i64>(tb), "sort scratch");
     const TOut to{ogene.p, oz.p, op.p, opadj.p, olf.p, op1.p, op2.p};
     const double* z = in.z;
+    if (prof) {
+        ck(cudaDeviceSynchronize(), "synchronize");
+        t_alloc = now() - tp;
+    }
     for (i64 c0 = 0; c0 < C; c0 += B) {
         const i64 nb = std::min(B, C - c0), n = nb * m, no = nb * k;
+        double ta = now();
         tkeys_kernel<<<grid_for(n), NT>>>(z, ld, c0, static_cast<int>(m), n, dka_in.p, dkz_in.p, dg1.p, dg2.p, doff.p,
                                           static_cast<int>(nb));
         ck(cudaGetLastError(), "table keys");
@@ -1037,11 +1045,20 @@ void table(const TableIn& in, const TableOut& out) {
         tout_kernel<<<grid_for(no), NT>>>(dorder.p, dpos.p, dbe.p, dpe.p, dqb.p, static_cast<int>(m), k, no, z,
                                           in.nz1, in.nz2, in.mean1, in.mean2, ld, c0, dn1.p, dn2.p, to);
         ck(cudaGetLastError(), "table rows");
+        if (prof) {
+            ck(cudaDeviceSynchronize(), "synchronize");
+            t_comp += now() - ta;
+            ta = now();
+        }
         const i64 h = c0 * k;
         if (c0 == 0) {  // the caller's fresh pages, touched while the first batch runs
             touch(out.gene, C * k * static_cast<i64>(sizeof(int)), nthr);
             for (double* a : {out.z, out.p, out.padj, out.logfc, out.pct1, out.pct2})
                 touch(a, C * k * static_cast<i64>(sizeof(double)), nthr);
+        }
+        if (prof) {
+            t_touch += now() - ta;
+            ta = now();
         }
         download(out.gene + h, ogene.p, no, hb, ev, nthr);
         download(out.z + h, oz.p, no, hb, ev, nthr);
@@ -1050,7 +1067,12 @@ void table(const TableIn& in, const TableOut& out) {
         download(out.logfc + h, olf.p, no, hb, ev, nthr);
         download(out.pct1 + h, op1.p, no, hb, ev, nthr);
         download(out.pct2 + h, op2.p, no, hb, ev, nthr);
+        if (prof) t_down += now() - ta;
     }
+    if (prof)
+        std::fprintf(stderr, "eca_deg gpu table: %d threads, %lld comparisons in batches of %lld, %lld rows: alloc %.3fs, "
+                     "keys+sorts+BH+rows %.3fs, touch %.3fs, download %.3fs, before the frees %.3fs\n", nthr,
+                     (long long)C, (long long)B, (long long)(C * k), t_alloc, t_comp, t_touch, t_down, now() - tp);
 }
 
 }  // namespace
@@ -1073,7 +1095,10 @@ extern "C" __attribute__((visibility("default"))) int ed_gpu_run(const ed::Matri
 extern "C" __attribute__((visibility("default"))) int ed_gpu_table(const ed::TableIn* in, const ed::TableOut* out,
                                                                    char* msg, int msg_len) {
     try {
+        const double t0 = ed::gpu::now();
         ed::gpu::table(*in, *out);
+        if (const char* pe = std::getenv("ECA_DEG_PROFILE"); pe && *pe == '1')
+            std::fprintf(stderr, "eca_deg gpu table: with the frees %.3fs\n", ed::gpu::now() - t0);
         return 0;
     } catch (const std::bad_alloc&) {
         return ed::E_MEMORY;
