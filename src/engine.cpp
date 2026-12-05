@@ -169,7 +169,14 @@ struct Scratch {
     Buf<int32_t> h, w, hr, wr, ha;  // per level; kept zero between genes, except w and wr
     Buf<int32_t> hf, wf;            // the histogram of every included row and its weights (hf zero between genes)
     Buf<int32_t> hg;                // the counting mode: one histogram per cluster
-    Buf<int64_t> lq;                // and each cluster's sum of levels
+    // this gene's summaries, read with the levels: per group its highest level, level sum, nonzero and stored
+    // entries; per cluster (one more: the groups outside a grouping) 1 + its highest level (its histogram's range)
+    // and the same sums
+    Buf<u16> gm;
+    Buf<int64_t> gs, gz, gn;
+    Buf<int32_t> top;
+    Buf<int64_t> cls, cnz, cst;
+    Buf<int8_t> md;  // per grouping: 1 walk, 2 count
     bool full = false;              // hf holds this gene's histogram
     int64_t f_lsum = 0, f_nz = 0;
     u128 f_ties = 0;
@@ -188,18 +195,29 @@ struct Ctx {
     const int32_t* lo;    // per cluster of a single run: its groups [lo, hi); lo = -1 for several runs
     const int32_t* hi;
     const uint8_t* one;   // per grouping: all its clusters are single runs
+    const int32_t* gcl;   // [grouping * groups + group]: the group's cluster in that grouping, or n_clusters
+    // the choice of walking or counting, per grouping k: walking costs 2 len (if it has comparisons against the rest)
+    // + sum over clusters of mult * stored + wlp * levels; counting 2 len + clp * levels
+    const int64_t* mult;  // per cluster: 1 per job it is a reference of, f per job comparison it is the target of
+    const int64_t* wlp;
+    const int64_t* clp;
     bool tie;
     bool small;  // N < 2^21: every tie sum fits in int64
     bool tiny;   // N < 2^17: every tie sum is an integer below 2^53, exact in doubles in any order
     double lpu;
     int mode;  // 0: per gene and grouping the cheaper of walking and counting, 1: walk, 2: count
+    // per-group summaries (highest level, level sum, nonzero entries) from a pass over each gene's levels: they pay
+    // with several groupings or reference-set jobs (level ranges, sums the walks need not add); one grouping
+    // against the rest walks every entry once anyway, so there the walks add the sums (K562: +9 % count cycles)
+    bool sum;
 };
 
 // The entries of cluster q in the stream s: f(p, pe) per run [p, pe) (a range of adjacent groups). ONE: every
 // cluster of the grouping is one run (a single grouping, and the first of several), compiled as the plain loop it
 // then is. The walks step a pointer: with an index and the stream's base the hot loops ran out of registers.
-template <bool ONE, class F>
-inline void runs(const Ctx& c, int32_t q, const u16* s, const u32* go, u32 base, F f) {
+template <bool ONE, bool SUM, class F>
+inline void runs(const Ctx& c, const Scratch& S, int32_t q, const u16* s, const u32* go, u32 base, F f) {
+    if (SUM && S.cst[q] == 0) return;  // nothing stored: sparse genes skip most clusters' runs
     if (ONE) {
         f(s + (go[c.lo[q]] - base), s + (go[c.hi[q]] - base));
         return;
@@ -208,6 +226,7 @@ inline void runs(const Ctx& c, int32_t q, const u16* s, const u32* go, u32 base,
         f(s + (go[c.t->cl_run[2 * m]] - base), s + (go[c.t->cl_run[2 * m + 1]] - base));
 }
 
+// Stored entries of cluster q (without the per-group pass)
 template <bool ONE>
 inline int64_t stored(const Ctx& c, int32_t q, const u32* go) {
     if (ONE) return go[c.hi[q]] - go[c.lo[q]];
@@ -317,28 +336,33 @@ Uni universe(const Ctx& c, Scratch& S, int32_t k, int64_t Lp, F fill) {
     return u;
 }
 
-// Walking: each comparison reads the entries of its clusters.
-template <bool ONE>
+// Walking: each comparison reads the entries of its clusters. SUM: the clusters' level sums and nonzero entries
+// are known (Ctx::sum); otherwise the walks add them.
+template <bool ONE, bool SUM>
 void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, const u32* go, u32 base, int64_t j,
                int64_t L) {
     const Tests& t = *c.t;
     const int64_t Lp = L + 1;
     if (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1]) {  // against the rest: one histogram of the grouping's rows
         const Uni U = universe(c, S, k, Lp, [&](int32_t* h, int64_t& ls) -> int64_t {
+            int64_t st = 0;
+            for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1] && SUM; ++q) {
+                ls += S.cls[q];
+                st += S.cst[q];
+            }
             if (c.uN[k] == c.N) {
                 for (int64_t e = 0; e < len; ++e) {
                     h[s[e]]++;
-                    ls += s[e];
+                    if (!SUM) ls += s[e];
                 }
                 return len;
             }
-            int64_t st = 0;
             for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q)
-                runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
-                    st += pe - p;
+                runs<ONE, SUM>(c, S, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
+                    if (!SUM) st += pe - p;
                     for (; p != pe; ++p) {
                         h[*p]++;
-                        ls += *p;
+                        if (!SUM) ls += *p;
                     }
                 });
             return st;
@@ -346,14 +370,16 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
         const int32_t* w = U.w;
         for (int64_t i = t.gr_rest_ptr[k]; i < t.gr_rest_ptr[k + 1]; ++i) {
             const int32_t ci = t.rest[i], q = t.target[ci];
-            int64_t u2 = 0, nz = 0, ls = 0, sc = 0;
-            runs<ONE>(c, q, s, go, base, [&](const u16* p, const u16* pe) {
-                sc += pe - p;
+            int64_t u2 = 0, nz = SUM ? S.cnz[q] : 0, ls = SUM ? S.cls[q] : 0, sc = SUM ? S.cst[q] : 0;
+            runs<ONE, SUM>(c, S, q, s, go, base, [&](const u16* p, const u16* pe) {
+                if (!SUM) sc += pe - p;
                 for (; p != pe; ++p) {
                     const int64_t l = *p;
                     u2 += w[l];
-                    nz += l != 0;
-                    ls += l;
+                    if (!SUM) {
+                        nz += l != 0;
+                        ls += l;
+                    }
                 }
             });
             const int64_t na = c.size[q], nr = c.uN[k] - na;
@@ -366,25 +392,32 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
         int32_t* ha = S.ha.p;
-        int64_t nr = 0, rs = 0, lsr = 0;
+        // the levels of the references and of the targets (without SUM: all)
+        int64_t nr = 0, rs = 0, lsr = 0, Lr = SUM ? 1 : Lp, Lw = SUM ? 1 : Lp;
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
-            runs<ONE>(c, t.job_ref[m], s, go, base, [&](const u16* p, const u16* pe) {
-                rs += pe - p;
+            runs<ONE, SUM>(c, S, t.job_ref[m], s, go, base, [&](const u16* p, const u16* pe) {
+                if (!SUM) rs += pe - p;
                 for (; p != pe; ++p) {
                     hr[*p]++;
-                    lsr += *p;
+                    if (!SUM) lsr += *p;
                 }
             });
             nr += c.size[t.job_ref[m]];
+            if (SUM) {
+                rs += S.cst[t.job_ref[m]];
+                lsr += S.cls[t.job_ref[m]];
+                Lr = imax(Lr, S.top[t.job_ref[m]]);
+            }
         }
+        for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1] && SUM; ++m) Lw = imax(Lw, S.top[t.target[t.job_cmp[m]]]);
         hr[0] += static_cast<int32_t>(nr - rs);
-        weights(hr, wr, Lp);
-        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lp, c.small, c.tiny) : 0;
+        weights(hr, wr, Lw);  // hr is zero above Lr
+        const u128 tiesr = c.tie ? tie_sum(hr, nullptr, Lr, c.small, c.tiny) : 0;
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
             const int32_t ci = t.job_cmp[m], q = t.target[ci];
             const int64_t na = c.size[q];
-            int64_t u2 = 0, nz = 0, ls = 0, sc = 0;
+            int64_t u2 = 0, nz = SUM ? S.cnz[q] : 0, ls = SUM ? S.cls[q] : 0, sc = SUM ? S.cst[q] : 0;
             u128 ties = tiesr;
             const auto clear = [&](const u16* p, const u16* pe) {
                 for (; p != pe; ++p) ha[*p] = 0;
@@ -393,14 +426,16 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
                 // the pooled tie term t^3 - t of a level grows by 3x(x + 1) when its count goes from x to x + 1:
                 // added while walking (ha: the cluster's own counts so far), so a second walk only clears ha
                 int64_t d = 0;
-                runs<ONE>(c, q, s, go, base, [&](const u16* p, const u16* pe) {
-                    sc += pe - p;
+                runs<ONE, SUM>(c, S, q, s, go, base, [&](const u16* p, const u16* pe) {
+                    if (!SUM) sc += pe - p;
                     for (; p != pe; ++p) {
                         const int64_t l = *p;
                         const int64_t x = hr[l] + ha[l];
                         u2 += wr[l];
-                        nz += l != 0;
-                        ls += l;
+                        if (!SUM) {
+                            nz += l != 0;
+                            ls += l;
+                        }
                         d += 3 * x * (x + 1);
                         ha[l]++;
                     }
@@ -410,18 +445,20 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
                 ties += static_cast<u128>(d);
                 u2 += (na - sc) * static_cast<int64_t>(wr[0]);
                 ha[0] = 0;
-                runs<ONE>(c, q, s, go, base, clear);
+                runs<ONE, SUM>(c, S, q, s, go, base, clear);
                 put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
                 continue;
             }
             // ha: the cluster's own histogram, for the tie terms
-            runs<ONE>(c, q, s, go, base, [&](const u16* p, const u16* pe) {
-                sc += pe - p;
+            runs<ONE, SUM>(c, S, q, s, go, base, [&](const u16* p, const u16* pe) {
+                if (!SUM) sc += pe - p;
                 for (; p != pe; ++p) {
                     const int64_t l = *p;
                     u2 += wr[l];
-                    nz += l != 0;
-                    ls += l;
+                    if (!SUM) {
+                        nz += l != 0;
+                        ls += l;
+                    }
                     ha[l]++;
                 }
             });
@@ -431,7 +468,7 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
             if (c.tie) {
                 ties += f3(hr[0] + ha[0]) - f3(hr[0]);
                 ha[0] = 0;
-                runs<ONE>(c, q, s, go, base, [&](const u16* p, const u16* pe) {
+                runs<ONE, SUM>(c, S, q, s, go, base, [&](const u16* p, const u16* pe) {
                     for (; p != pe; ++p) {
                         const int64_t l = *p;
                         if (ha[l]) ties += f3(hr[l] + ha[l]) - f3(hr[l]);
@@ -440,42 +477,43 @@ void gene_walk(const Ctx& c, Scratch& S, int32_t k, const u16* s, int64_t len, c
                 });
             } else {
                 ha[0] = 0;
-                runs<ONE>(c, q, s, go, base, clear);
+                runs<ONE, SUM>(c, S, q, s, go, base, clear);
             }
             put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
-        std::memset(hr, 0, Lp * sizeof(int32_t));
+        std::memset(hr, 0, Lr * sizeof(int32_t));
     }
 }
 
 // Counting: one histogram per cluster of grouping k, then every comparison works on histograms only (dense genes).
-template <bool ONE>
-bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go, u32 base, int64_t j, int64_t L) {
+template <bool ONE, bool SUM>
+void gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go, u32 base, int64_t j, int64_t L,
+                int32_t* hg, bool built) {
     const Tests& t = *c.t;
     const int64_t Lp = L + 1, q0 = t.gr_ptr[k], nk = t.gr_ptr[k + 1] - q0;
-    if ((S.hg.n < nk * Lp && !S.hg.alloc(nk * Lp, false)) || (S.lq.n < nk && !S.lq.alloc(nk, false))) return false;
-    int32_t* hg = S.hg.p;
-    int64_t* lq = S.lq.p;
-    std::memset(hg, 0, nk * Lp * sizeof(int32_t));
-    for (int64_t q = q0; q < q0 + nk; ++q) {
+    const int64_t* lq = S.cls.p;  // filled by the build without SUM
+    // cluster q's histogram is hg[(q - q0) * Lp, + top(q)); the rest is not written
+    const auto top = [&](int64_t q) -> int64_t { return SUM ? S.top[q] : Lp; };
+    for (int64_t q = q0; q < q0 + nk && !built; ++q) {
         int32_t* hh = hg + (q - q0) * Lp;
-        int64_t sc = 0, ls = 0;  // the level sum here, not as l * hh[l] in the comparisons (a 64-bit product)
-        runs<ONE>(c, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
-            sc += pe - p;
+        std::memset(hh, 0, top(q) * sizeof(int32_t));
+        int64_t ls = 0, sc = SUM ? S.cst[q] : 0;
+        runs<ONE, SUM>(c, S, static_cast<int32_t>(q), s, go, base, [&](const u16* p, const u16* pe) {
+            if (!SUM) sc += pe - p;
             for (; p != pe; ++p) {
                 hh[*p]++;
-                ls += *p;
+                if (!SUM) ls += *p;
             }
         });
+        if (!SUM) S.cls[q] = ls;
         hh[0] += static_cast<int32_t>(c.size[q] - sc);
-        lq[q - q0] = ls;
     }
     if (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1]) {
         const Uni U = universe(c, S, k, Lp, [&](int32_t* h, int64_t& ls) -> int64_t {
             for (int64_t q = 0; q < nk; ++q) {
                 const int32_t* hh = hg + q * Lp;
-                for (int64_t l = 0; l < Lp; ++l) h[l] += hh[l];
-                ls += lq[q];
+                for (int64_t l = 0, n = top(q0 + q); l < n; ++l) h[l] += hh[l];
+                ls += lq[q0 + q];
             }
             return c.uN[k];  // hg counts every row, the zeros that are not stored too
         });
@@ -483,8 +521,8 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
             const int32_t ci = t.rest[i], q = t.target[ci];
             const int32_t* hh = hg + (q - q0) * Lp;
             uint64_t uu = 0;
-            for (int64_t l = 0; l < Lp; ++l) uu += mulw(hh[l], U.w[l]);
-            const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q - q0];
+            for (int64_t l = 0, n = top(q); l < n; ++l) uu += mulw(hh[l], U.w[l]);
+            const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q];
             const int64_t na = c.size[q], nr = c.uN[k] - na, nz = na - hh[0];
             put(c, j, ci, u2 - na * na, na, nr, U.ties, nz, U.nz - nz, ls, U.lsum - ls);
         }
@@ -493,73 +531,226 @@ bool gene_count(const Ctx& c, Scratch& S, int32_t k, const u16* s, const u32* go
     for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
         int32_t* hr = S.hr.p;
         int32_t* wr = S.wr.p;
-        int64_t nr = 0, lsr = 0;
+        int64_t nr = 0, lsr = 0, Lr = 1, Lw = 1;
         for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) {
             const int32_t q = t.job_ref[m];
             const int32_t* hh = hg + (q - q0) * Lp;
-            for (int64_t l = 0; l < Lp; ++l) hr[l] += hh[l];
+            for (int64_t l = 0, n = top(q); l < n; ++l) hr[l] += hh[l];
             nr += c.size[q];
-            lsr += lq[q - q0];
+            lsr += lq[q];
+            Lr = imax(Lr, top(q));
         }
-        weights(hr, wr, Lp);
+        for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) Lw = imax(Lw, top(t.target[t.job_cmp[m]]));
+        weights(hr, wr, Lw);
         const int64_t nzr = nr - hr[0];
         for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
             const int32_t ci = t.job_cmp[m], q = t.target[ci];
             const int32_t* hh = hg + (q - q0) * Lp;
+            const int64_t n = top(q);
             uint64_t uu = 0;
-            for (int64_t l = 0; l < Lp; ++l) uu += mulw(hh[l], wr[l]);
-            const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q - q0];
+            for (int64_t l = 0; l < n; ++l) uu += mulw(hh[l], wr[l]);
+            const int64_t u2 = static_cast<int64_t>(uu), ls = lq[q];
             const int64_t na = c.size[q], nz = na - hh[0];
-            const u128 ties = c.tie ? tie_sum(hr, hh, Lp, c.small, c.tiny) : 0;
+            u128 ties = 0;
+            if (c.tie) {  // the target's levels, then the references' above them
+                ties = tie_sum(hr, hh, n, c.small, c.tiny);
+                if (Lr > n) ties += tie_sum(hr + n, nullptr, Lr - n, c.small, c.tiny);
+            }
             put(c, j, ci, u2, na, nr, ties, nz, nzr, ls, lsr);
         }
-        std::memset(hr, 0, Lp * sizeof(int32_t));
+        std::memset(hr, 0, Lr * sizeof(int32_t));
     }
-    return true;
 }
 
 // All comparisons for one gene. s: its levels, groups in order; go[g]..go[g+1]: group g's run in s.
 bool gene(const Ctx& c, Scratch& S, const u16* s, int64_t len, const u32* go, u32 base, int64_t j) {
     const Tests& t = *c.t;
+    const int64_t G = t.n_groups, nc = t.n_clusters + 1;
+    if (S.gm.n < G && !(S.gm.alloc(G, false) && S.gs.alloc(G, false) && S.gz.alloc(G, false) && S.gn.alloc(G, false)))
+        return false;
+    if (S.top.n < nc && !(S.top.alloc(nc, false) && S.cls.alloc(nc, false) && S.cnz.alloc(nc, false) && S.cst.alloc(nc, false)))
+        return false;
     u16 mx = 0;
-    for (int64_t e = 0; e < len; ++e) mx = s[e] > mx ? s[e] : mx;
-    const int64_t L = mx, Lp = L + 1;
-    bool ok = true;
-    S.full = false;
-    for (int32_t k = 0; k < t.n_groupings && ok; ++k) {
-        int mode = c.mode;
-        if (mode == 0) {  // entry steps against level steps, which vectorize: COUNT_WEIGHT / 8 of an entry step
-            const int64_t q0 = t.gr_ptr[k], nk = t.gr_ptr[k + 1] - q0, f = c.tie ? 2 : 1;
-            int64_t lenk = len;
-            if (c.uN[k] != c.N) {
-                lenk = 0;
-                for (int64_t q = q0; q < q0 + nk; ++q) lenk += stored<false>(c, static_cast<int32_t>(q), go);
+    for (int64_t g = 0; g < G && c.sum; ++g) {  // per group: highest level, level sum, nonzero entries (32-bit pieces)
+        const u16* p = s + (go[g] - base);
+        const int64_t n = go[g + 1] - go[g];
+        u16 m = 0;
+        int64_t sum = 0, nz = 0;
+        for (int64_t e0 = 0; e0 < n; e0 += 32768) {
+            const int64_t e1 = n - e0 < 32768 ? n : e0 + 32768;
+            u32 a = 0, b = 0;
+            for (int64_t e = e0; e < e1; ++e) {
+                const u16 x = p[e];
+                m = x > m ? x : m;
+                a += x;
+                b += x != 0;
             }
-            int64_t walk = 0, count = 2 * lenk + nk * Lp;
-            if (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1]) {
-                walk += 2 * lenk + 2 * Lp;
-                count += nk * Lp + 2 * Lp + 2 * (t.gr_rest_ptr[k + 1] - t.gr_rest_ptr[k]) * Lp;
+            sum += a;
+            nz += b;
+        }
+        S.gm[g] = m;
+        S.gs[g] = sum;
+        S.gz[g] = nz;
+        S.gn[g] = n;
+        mx = m > mx ? m : mx;
+    }
+    if (!c.sum)  // the gene's highest level only; the walks count the rest
+        for (int64_t e = 0; e < len; ++e) mx = s[e] > mx ? s[e] : mx;
+    for (int64_t q = 0; q < nc && c.sum; ++q) {
+        S.top[q] = 1;
+        S.cls[q] = S.cnz[q] = S.cst[q] = 0;
+    }
+    for (int64_t k = 0; k < t.n_groupings && c.sum; ++k) {  // per cluster, from its groups
+        if (c.one[k]) {  // a range of groups each: in registers (the scatter below waits on its own stores here)
+            for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q) {
+                int32_t tq = 1;
+                int64_t a = 0, b = 0, n = 0;
+                for (int32_t g = c.lo[q]; g < c.hi[q]; ++g) {
+                    tq = tq > S.gm[g] + 1 ? tq : S.gm[g] + 1;
+                    a += S.gs[g];
+                    b += S.gz[g];
+                    n += S.gn[g];
+                }
+                S.top[q] = tq;
+                S.cls[q] = a;
+                S.cnz[q] = b;
+                S.cst[q] = n;
+            }
+            continue;
+        }
+        const int32_t* gc = c.gcl + k * G;
+        for (int64_t g = 0; g < G; ++g) {
+            const int32_t q = gc[g];
+            S.top[q] = S.top[q] > S.gm[g] + 1 ? S.top[q] : S.gm[g] + 1;
+            S.cls[q] += S.gs[g];
+            S.cnz[q] += S.gz[g];
+            S.cst[q] += S.gn[g];
+        }
+    }
+    if (len == 0) {  // nothing stored: every comparison is all zeros (as the walks would put it)
+        for (int64_t k = 0; k < t.n_groupings; ++k) {
+            for (int64_t i = t.gr_rest_ptr[k]; i < t.gr_rest_ptr[k + 1]; ++i) {
+                const int32_t ci = t.rest[i];
+                const int64_t na = c.size[t.target[ci]], nr = c.uN[k] - na;
+                put(c, j, ci, na * nr, na, nr, 0, 0, 0, 0, 0);
             }
             for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
-                for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) walk += c.one[k] ? stored<true>(c, t.job_ref[m], go) : stored<false>(c, t.job_ref[m], go);
-                walk += 2 * Lp;
-                count += (t.job_ref_ptr[jb + 1] - t.job_ref_ptr[jb] + 2) * Lp;
+                int64_t nr = 0;
+                for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) nr += c.size[t.job_ref[m]];
                 for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
-                    walk += f * (c.one[k] ? stored<true>(c, t.target[t.job_cmp[m]], go) : stored<false>(c, t.target[t.job_cmp[m]], go));
-                    count += (f + 1) * Lp;
+                    const int32_t ci = t.job_cmp[m];
+                    const int64_t na = c.size[t.target[ci]];
+                    put(c, j, ci, na * nr, na, nr, 0, 0, 0, 0, 0);
                 }
             }
+        }
+        return true;
+    }
+    const int64_t L = mx, Lp = L + 1, K = t.n_groupings;
+    if (S.md.n < K && !S.md.alloc(K, false)) return false;
+    int64_t hgn = 0, ncount = 0;  // the counting groupings' histograms, one after another
+    for (int32_t k = 0; k < K; ++k) {
+        int mode = c.mode;
+        if (mode == 0) {  // entry steps against level steps, which vectorize: COUNT_WEIGHT / 8 of an entry step
+            int64_t lenk = 0, wk = 0;
+            if (c.sum) {
+                for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q) {
+                    lenk += S.cst[q];
+                    wk += c.mult[q] * S.cst[q];
+                }
+            } else {
+                const int64_t f = c.tie ? 2 : 1;
+                const auto st = [&](int32_t q) { return c.one[k] ? stored<true>(c, q, go) : stored<false>(c, q, go); };
+                lenk = len;
+                if (c.uN[k] != c.N) {
+                    lenk = 0;
+                    for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q) lenk += st(static_cast<int32_t>(q));
+                }
+                for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
+                    for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) wk += st(t.job_ref[m]);
+                    for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) wk += f * st(t.target[t.job_cmp[m]]);
+                }
+            }
+            const int64_t walk = (t.gr_rest_ptr[k] < t.gr_rest_ptr[k + 1] ? 2 * lenk : 0) + wk + c.wlp[k] * Lp;
+            const int64_t count = 2 * lenk + c.clp[k] * Lp;
             mode = count * (t.count_weight > 0 ? t.count_weight : COUNT_WEIGHT) < walk * 8 ? 2 : 1;
         }
-        if (mode == 2)
-            ok = c.one[k] ? gene_count<true>(c, S, k, s, go, base, j, L) : gene_count<false>(c, S, k, s, go, base, j, L);
-        else if (c.one[k])
-            gene_walk<true>(c, S, k, s, len, go, base, j, L);
-        else
-            gene_walk<false>(c, S, k, s, len, go, base, j, L);
+        S.md[k] = static_cast<int8_t>(mode);
+        if (mode == 2) {
+            hgn += (t.gr_ptr[k + 1] - t.gr_ptr[k]) * Lp;
+            ++ncount;
+        }
+    }
+    if (S.hg.n < hgn && !S.hg.alloc(hgn, false)) return false;
+    // two counting groupings build their histograms in one walk over the groups: a group's entries go into its own
+    // histogram, which is added to its cluster of either; a group with few entries for its levels adds each entry to
+    // both (docs/experiments.md, several groupings)
+    int32_t* hk = S.hg.p;
+    int32_t pend = -1;  // a counting grouping waiting for its partner
+    int32_t* hpend = nullptr;
+    for (int32_t k = 0; k < K && ncount >= 2 && c.sum; ++k) {
+        if (S.md[k] != 2) continue;
+        int32_t* h = hk;
+        hk += (t.gr_ptr[k + 1] - t.gr_ptr[k]) * Lp;
+        if (pend < 0) {
+            pend = k;
+            hpend = h;
+            continue;
+        }
+        const int32_t a = pend, b = k;
+        const int64_t qa0 = t.gr_ptr[a], qb0 = t.gr_ptr[b], nc0 = t.n_clusters;
+        for (int64_t q = qa0; q < t.gr_ptr[a + 1]; ++q) std::memset(hpend + (q - qa0) * Lp, 0, S.top[q] * sizeof(int32_t));
+        for (int64_t q = qb0; q < t.gr_ptr[b + 1]; ++q) std::memset(h + (q - qb0) * Lp, 0, S.top[q] * sizeof(int32_t));
+        for (int64_t g = 0; g < G; ++g) {
+            const u16* p = s + (go[g] - base);
+            const u16* pe = s + (go[g + 1] - base);
+            if (p == pe) continue;
+            const int32_t qa = c.gcl[a * G + g], qb = c.gcl[b * G + g];
+            int32_t* x = qa < nc0 ? hpend + (qa - qa0) * Lp : nullptr;
+            int32_t* y = qb < nc0 ? h + (qb - qb0) * Lp : nullptr;
+            const int64_t rg = S.gm[g] + 1;
+            if (x && y && (pe - p) * 4 >= rg) {  // the group's own histogram (S.ha, kept zero), added to both
+                int32_t* tmp = S.ha.p;
+                for (; p != pe; ++p) tmp[*p]++;
+                for (int64_t l = 0; l < rg; ++l) {
+                    const int32_t v = tmp[l];
+                    x[l] += v;
+                    y[l] += v;
+                    tmp[l] = 0;
+                }
+            } else if (x && y) {
+                for (; p != pe; ++p) {
+                    const u32 l = *p;
+                    x[l]++;
+                    y[l]++;
+                }
+            } else if (x || y) {
+                int32_t* z = x ? x : y;
+                for (; p != pe; ++p) z[*p]++;
+            }
+        }
+        for (int64_t q = qa0; q < t.gr_ptr[a + 1]; ++q) hpend[(q - qa0) * Lp] += static_cast<int32_t>(c.size[q] - S.cst[q]);
+        for (int64_t q = qb0; q < t.gr_ptr[b + 1]; ++q) h[(q - qb0) * Lp] += static_cast<int32_t>(c.size[q] - S.cst[q]);
+        S.md[a] = S.md[b] = 3;  // counting, histograms built
+        pend = -1;
+    }
+    S.full = false;
+    hk = S.hg.p;
+    for (int32_t k = 0; k < K; ++k) {
+        const int mode = S.md[k];
+        if (mode >= 2) {
+            const bool b = mode == 3;
+            if (c.sum) c.one[k] ? gene_count<true, true>(c, S, k, s, go, base, j, L, hk, b) : gene_count<false, true>(c, S, k, s, go, base, j, L, hk, b);
+            else c.one[k] ? gene_count<true, false>(c, S, k, s, go, base, j, L, hk, b) : gene_count<false, false>(c, S, k, s, go, base, j, L, hk, b);
+            hk += (t.gr_ptr[k + 1] - t.gr_ptr[k]) * Lp;
+        } else if (c.sum) {
+            c.one[k] ? gene_walk<true, true>(c, S, k, s, len, go, base, j, L) : gene_walk<false, true>(c, S, k, s, len, go, base, j, L);
+        } else {
+            c.one[k] ? gene_walk<true, false>(c, S, k, s, len, go, base, j, L) : gene_walk<false, false>(c, S, k, s, len, go, base, j, L);
+        }
     }
     if (S.full) std::memset(S.hf.p, 0, Lp * sizeof(int32_t));
-    return ok;
+    return true;
 }
 
 template <class V, class I>
@@ -707,9 +898,38 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
             one[k] &= clo[q] >= 0;
         }
     }
+    Buf<int32_t> gcl;  // each group's cluster per grouping; n_clusters: none
+    if (!gcl.alloc(K * G, false)) return E_MEMORY;
+    for (int64_t i = 0; i < K * G; ++i) gcl[i] = static_cast<int32_t>(t.n_clusters);
+    for (int64_t k = 0; k < K; ++k)
+        for (int64_t q = t.gr_ptr[k]; q < t.gr_ptr[k + 1]; ++q)
+            for (int64_t m = t.cl_ptr[q]; m < t.cl_ptr[q + 1]; ++m)
+                for (int64_t g = t.cl_run[2 * m]; g < t.cl_run[2 * m + 1]; ++g) gcl[k * G + g] = static_cast<int32_t>(q);
+    Buf<int64_t> mult, wlp, clp;  // the cost model's terms (Ctx)
+    if (!mult.alloc(t.n_clusters, true) || !wlp.alloc(K, true) || !clp.alloc(K, true)) return E_MEMORY;
+    const int64_t f = t.tie_correct ? 2 : 1;
+    for (int64_t k = 0; k < K; ++k) {
+        const int64_t nk = t.gr_ptr[k + 1] - t.gr_ptr[k], nrest = t.gr_rest_ptr[k + 1] - t.gr_rest_ptr[k];
+        clp[k] = nk;
+        if (nrest) {
+            wlp[k] += 2;
+            clp[k] += nk + 2 + 2 * nrest;
+        }
+        for (int64_t jb = t.gr_job_ptr[k]; jb < t.gr_job_ptr[k + 1]; ++jb) {
+            wlp[k] += 2;
+            clp[k] += t.job_ref_ptr[jb + 1] - t.job_ref_ptr[jb] + 2;
+            for (int64_t m = t.job_ref_ptr[jb]; m < t.job_ref_ptr[jb + 1]; ++m) mult[t.job_ref[m]] += 1;
+            for (int64_t m = t.job_cmp_ptr[jb]; m < t.job_cmp_ptr[jb + 1]; ++m) {
+                mult[t.target[t.job_cmp[m]]] += f;
+                clp[k] += f + 1;
+            }
+        }
+    }
+    bool sum = K >= 2;
+    for (int64_t k = 0; k < K; ++k) sum |= t.gr_job_ptr[k + 1] - t.gr_job_ptr[k] >= 2;
     Scratch* scratch = new (std::nothrow) Scratch[T];
     if (!scratch) return E_MEMORY;
-    const Ctx ctx{&t, &o, N, C, csize.p, uN.p, clo.p, chi.p, one.p, t.tie_correct, N < (int64_t(1) << 21), N < (int64_t(1) << 17), lpu, t.mode};
+    const Ctx ctx{&t, &o, N, C, csize.p, uN.p, clo.p, chi.p, one.p, gcl.p, mult.p, wlp.p, clp.p, t.tie_correct, N < (int64_t(1) << 21), N < (int64_t(1) << 17), lpu, t.mode, sum};
 
     const int64_t PF = t.prefetch_rows > 0 ? t.prefetch_rows : ED_PF, PL = t.prefetch_lines > 0 ? t.prefetch_lines : ED_PL;
     for (int64_t ib = 0; ib < nb && !err; ++ib) {
