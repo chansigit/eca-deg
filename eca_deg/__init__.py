@@ -109,6 +109,7 @@ def wilcoxon(
     levels_per_unit=100,
     n_threads=None,
     block_entries=None,
+    device="cpu",
 ):
     """Rank-sum tests of groups of cells, for every gene.
 
@@ -123,7 +124,16 @@ def wilcoxon(
     n_threads: default the CPUs this process may use. Results do not depend on it.
     block_entries: values copied per pass (2 bytes each); default 256 per row, between 2^24 and 2^27. Results do not
        depend on it.
+    device: "cpu", or "gpu" for the CUDA engine (the same bytes; needs eca_deg/_gpu.so, built with ECA_DEG_CUDA=1).
     """
+    if device not in ("cpu", "gpu"):
+        raise ValueError('device must be "cpu" or "gpu"')
+    gpu_lib = None
+    if device == "gpu":
+        gpu_lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_gpu.so")
+        if not os.path.exists(gpu_lib):
+            raise RuntimeError("eca-deg was built without its GPU engine (build with ECA_DEG_CUDA=1)")
+        gpu_lib = os.fsencode(gpu_lib)
     mat, keep = _matrix(X)
     codes = np.asarray(codes)
     many = codes.ndim == 2
@@ -247,7 +257,7 @@ def wilcoxon(
     args.update({name: _addr(a) for name, a in arr.items()})
     args.update({name: _addr(a) for name, a in out.items()})
     if C and ng and joint.shape[0]:
-        run_engine(args)
+        run_engine(args, gpu_lib)
     del keep
     n1, n2 = np.asarray(n1, np.int64), np.asarray(n2, np.int64)
     res = [Result(comps, n1[a:b], n2[a:b], levels_per_unit, **{n: x[:, a:b] for n, x in out.items()})

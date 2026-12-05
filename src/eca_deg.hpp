@@ -55,7 +55,7 @@ struct Out {
 };
 
 // Error bits a kernel returns.
-enum : int { E_UNSORTED = 1, E_INDEX = 2, E_NEGATIVE = 4, E_RANGE = 8, E_MEMORY = 16 };
+enum : int { E_UNSORTED = 1, E_INDEX = 2, E_NEGATIVE = 4, E_RANGE = 8, E_MEMORY = 16, E_GPU = 32 };
 constexpr int MAX_LEVEL = 65535;
 
 struct TableIn {  // the engine's results (gene-major: [gene * ld + comparison]) and group sizes
@@ -80,5 +80,7 @@ LogfcFn logfc_fn();
 using RunFn = int (*)(const Matrix&, const Tests&, const Out&);
 const char* kernel_name();
 void run(const Matrix&, const Tests&, const Out&);  // throws std::invalid_argument / std::bad_alloc
+// The GPU engine (src/gpu.cu) from the shared library at lib_path: same results; also std::runtime_error.
+void run_gpu(const char* lib_path, const Matrix&, const Tests&, const Out&);
 
 }  // namespace ed

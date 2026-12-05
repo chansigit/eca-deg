@@ -69,13 +69,15 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
     void table(const TableIn&, const TableOut&) except +
     const char* kernel_name() except +
     void run(const Matrix&, const Tests&, const Out&) except +
+    void run_gpu(const char*, const Matrix&, const Tests&, const Out&) except +
 
 
 def engine_name():
     return kernel_name().decode()
 
 
-def run_engine(dict a):
+def run_engine(dict a, bytes gpu_lib=None):
+    """gpu_lib: the path of _gpu.so to run on the GPU; None: the CPU engine."""
     cdef Matrix m
     cdef Tests t
     cdef Out o
@@ -108,8 +110,14 @@ def run_engine(dict a):
     o.nz2 = <int32_t*><size_t>a["nz2"]
     o.mean1 = <float*><size_t>a["mean1"]
     o.mean2 = <float*><size_t>a["mean2"]
+    cdef const char* lib = NULL
+    if gpu_lib is not None:
+        lib = gpu_lib
     with nogil:
-        run(m, t, o)
+        if lib == NULL:
+            run(m, t, o)
+        else:
+            run_gpu(lib, m, t, o)
 
 
 def make_table(dict a):
