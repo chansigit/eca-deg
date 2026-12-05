@@ -293,6 +293,9 @@ def test_table_and_bh():
     full = res.table(full=True)
     assert len(full) == 3 * dense.shape[1]
     c, g = full["comparison"].to_numpy(), full["gene"].to_numpy()
+    m = dense.shape[1]
+    np.testing.assert_array_equal(c, np.repeat(np.arange(3, dtype=np.int32), m))
+    np.testing.assert_array_equal(full["rank"], np.tile(np.arange(m, dtype=np.int32), 3))
     np.testing.assert_array_equal(full["z"], res.z[c, g])
     np.testing.assert_allclose(full["pval"], res.pvals[c, g], rtol=1e-12)  # libm erfc vs scipy erfc
     np.testing.assert_allclose(full["pval_adj"], res.pvals_adj[c, g], rtol=1e-12)

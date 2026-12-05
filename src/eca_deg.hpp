@@ -70,6 +70,7 @@ struct TableIn {  // the engine's results (gene-major: [gene * ld + comparison])
 struct TableOut {  // [n_comp][k]
     int32_t* gene;
     double *z, *p, *padj, *logfc, *pct1, *pct2;
+    int32_t *comp = nullptr, *rank = nullptr;  // each row's comparison and rank (optional)
 };
 void table(const TableIn&, const TableOut&);
 // out[g] = log2((expm1(a[g]) + 1e-9) / (expm1(b[g]) + 1e-9)) in the CPU build dispatch.cpp picks (src/vmath.cpp)

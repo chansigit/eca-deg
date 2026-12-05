@@ -63,6 +63,8 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         double* logfc
         double* pct1
         double* pct2
+        int32_t* comp
+        int32_t* rank
 
     void table(const TableIn&, const TableOut&) except +
     const char* kernel_name() except +
@@ -128,5 +130,7 @@ def make_table(dict a):
     o.logfc = <double*><size_t>a["logfc"]
     o.pct1 = <double*><size_t>a["pct1"]
     o.pct2 = <double*><size_t>a["pct2"]
+    o.comp = <int32_t*><size_t>a["comp"]
+    o.rank = <int32_t*><size_t>a["rank"]
     with nogil:
         table(i, o)

@@ -205,6 +205,11 @@ void table(const TableIn& in, const TableOut& out) {
                     out.pct1[o] = c1 / n1;
                     out.pct2[o] = c2 / n2;
                 }
+                if (out.comp)  // by the threads that write the rows: numpy's repeat and tile were serial
+                    for (int64_t r = 0; r < k; ++r) {
+                        out.comp[c * k + r] = static_cast<int32_t>(c);
+                        out.rank[c * k + r] = static_cast<int32_t>(r);
+                    }
             }
         }
     }
