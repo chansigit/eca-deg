@@ -1,6 +1,8 @@
 // Picks the engine built for this CPU: Zen 4/5 and Zen 2 have their own builds, other CPUs the generic AVX-512 or AVX2
 // build, or the baseline x86-64 one; Skylake-SP the AVX2 build (its 512-bit vectors lower the clock: the copy phase
 // was 17-20 % slower with them, docs/experiments.md). ECA_DEG_ARCH=<name> forces one (tests, benchmarks).
+#include <dlfcn.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -68,8 +70,7 @@ const char* kernel_name() { return choose()->name; }
 
 LogfcFn logfc_fn() { return choose()->logfc; }
 
-void run(const Matrix& m, const Tests& t, const Out& o) {
-    const int err = choose()->fn(m, t, o);
+void check(int err) {
     if (err & E_MEMORY) throw std::bad_alloc();
     if (err & E_INDEX) throw std::invalid_argument("a column index is out of range");
     if (err & E_UNSORTED) throw std::invalid_argument("column indices must be sorted and unique within each row");
@@ -77,6 +78,20 @@ void run(const Matrix& m, const Tests& t, const Out& o) {
     if (err & E_RANGE)
         throw std::invalid_argument("a value is too large: levels_per_unit * value must stay below " +
                                     std::to_string(MAX_LEVEL));
+}
+
+void run(const Matrix& m, const Tests& t, const Out& o) { check(choose()->fn(m, t, o)); }
+
+void run_gpu(const char* lib_path, const Matrix& m, const Tests& t, const Out& o) {
+    using GpuFn = int (*)(const Matrix*, const Tests*, const Out*, char*, int);
+    void* h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);  // stays loaded; a second dlopen returns the same handle
+    if (!h) throw std::runtime_error(std::string("eca-deg GPU library: ") + dlerror());
+    const auto fn = reinterpret_cast<GpuFn>(dlsym(h, "ed_gpu_run"));
+    if (!fn) throw std::runtime_error("eca-deg GPU library: no ed_gpu_run");
+    char msg[512] = {0};
+    const int err = fn(&m, &t, &o, msg, sizeof msg);
+    if (err & E_GPU) throw std::runtime_error(std::string("eca-deg GPU: ") + msg);
+    check(err);
 }
 
 }  // namespace ed
