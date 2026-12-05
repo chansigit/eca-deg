@@ -155,9 +155,19 @@ of the Skylake one (K562 OVR 1 thread 9.4-9.7 against 12.9-13.8 s, 24 threads 0.
 | same, Fat both clusterings, 6 rounds | skx / avx2 / skx 256-bit copy | 3.1-3.4 / 3.0-3.4 / 3.2-3.3 | — | inside the noise of the loaded node |
 | Zen 4 (EPYC 8224P, dev node), 2 rounds | znver4 / avx2 / avx512 | K562 OVR 5.90-5.91 (count 1.80) / 6.20 (2.06) / 5.89 (1.78); Fat 1.80 / 1.81-1.83 / 1.81 | znver4 kept | AVX-512 helps the count on Zen 4 (its 512-bit units do not lower the clock); znver4 and the generic AVX-512 build are equal |
 
-Zen 4 Siena (znver4): the first job (54648644, sh04-01n27) measured nothing: its test suite, 5 s elsewhere,
-took 80 min with 10 s of CPU in all (the node waited on its file system) and the job hit its time limit.
-Resubmitted on the build with `level_fast`, that node excluded.
+**Zen 4 Siena (EPYC 8224P, 24 cores, znver4; job 54768633, 12-05, snapshot 2955af4):** the defaults (the "CW 2"
+setting) at 1 thread / 24 threads: Fat 1.27 / 0.107 s (11.9x), K562 OVR 5.96 / 0.42 s (14.2x), OVO 7.09 / 0.47 s
+(15x). Prefetch within 1.5 % (PL 4: 0.3-1.5 % faster at 1 thread, 1-2 % slower at 24; PL 16 3-4 % slower); CW 1 3.4 %
+faster on OVO at 1 thread, 2-3 % slower elsewhere. Larger blocks help more than on Rome at 1 thread: Fat 2^26
+1.21 s (−5 %), K562 OVR 2^28 5.48 s (−8 %, a 512 MB buffer against the rule's 159 MB), OVO 2^28 6.63 s (−6.6 %);
+at 24 threads 2^25 / 2^27 are 1-3.5 % faster and 2^28 slower. Defaults kept: the block gain costs 2-3x the copy
+buffer and shrinks with threads. (The first Siena job, 54648644 on sh04-01n27, measured nothing: its file system
+stalled the test suite for 80 min.)
+
+Whole-node benchmark of the same snapshot (job 54768631): K562 OVR 6.39 / 0.95 / 0.45 s at 1 / 8 / 24 threads,
+OVO 7.52 / 1.10 / 0.50 s, 0.56 GB above the input; Fat r1.0 round 1.33 / 0.21 / 0.12 s, r2.0 1.52 / 0.25 / 0.13 s.
+Both Fat clusterings in one call against two calls: 1.80 against 2.69 s at 1 thread, 0.29 against 0.43 s at 8,
+0.14-0.17 against 0.22-0.28 s at 24; same bytes.
 
 ## Memory for speed
 
@@ -274,6 +284,8 @@ comparisons, best of 5, Milan dev node; every variant hashed: all give the 0.1.0
 | For a full table (k > m / 8): the tile's means and nonzero counts made contiguous with z (gene-major input: the output loop's reads were one cache line per gene and array) | 147 us | 599 us | yes (transpose 37 -> 96 us, output rows 445 -> 307 us) |
 | The full table's log fold changes in 4-lane vectors: msun's expm1 and log2 as GCC vector extensions (`em::v4` in `emath.hpp`, compiled per build in `src/vmath.cpp`); a lane outside the vector code's range (tiny, huge or non-finite input) sends its 4 genes to the scalar code. Same bytes in every build | 147 us | Milan (AVX2) 600 -> 505 us; Zen 4 dev node 657 -> 543 (AVX2) / 509 us (AVX-512) | yes, AVX2 builds and up (output rows 307 -> 217 us) |
 | The same vectors in the baseline (SSE2) build | | 1,125-1,192 us (scalar 597-600) | no: SSE2 has no 64-bit lane compares or shifts, GCC emulates them; the baseline keeps the scalar loop |
+| Huge pages for the output arrays (`madvise(MADV_HUGEPAGE)` before `make_table`; these nodes give huge pages only on request, and numpy does not ask on kernels before 4.6). K562 OVR full table (17.6 M rows, 1.06 GB), Milan dev node, 4 threads, 3 rounds alternated | — | table + comparison/rank columns + dropping the frame: 0.47-0.50 → 0.33-0.37 s (`make_table` 0.34 → 0.31-0.34, release 0.08-0.11 → 0.006 s); minor faults 290-330 k → 6 k; same hash. `NUMPY_MADVISE_HUGEPAGE=1` gives the same (0.331 s) | not in the library: numpy leaves it off on these kernels on purpose (compaction before Linux 4.6 was slow, and `defrag` is `always` here), so it is the caller's switch (`tabpf.py` in the run directory) |
+| Huge pages for the table's input (the engine's gene-major z, counts and means: the tile reads one line per gene 16 KB apart, a new 4 KB page each time). Harness with its inputs 2 MB aligned and madvised (412 MB in huge pages), Milan dev node, 1 thread, 2 rounds alternated | 146 → 143 us (transpose 14-17 → 10 us) | 515 → 495 us (transpose 96 → 80 us) | the caller's switch as the row above (`NUMPY_MADVISE_HUGEPAGE=1` covers the engine's output arrays too); the rest of the transpose is memory, not the TLB (`tabbenchh.cpp` in the run directory) |
 
 Where the full table's time goes now (Milan, AVX2 build): output rows 217 us, gathering and transposing the tile
 97 us, \|z\| order 90 us, BH 77 us (erfc), z order 23 us. Before the z order row: output rows 405 us, z order 134 us,
@@ -291,6 +303,7 @@ come as a categorical (one string object per row cost more than the table).
 | Two-level transpose (partition all values by gene block first, then scatter within a block) | the partition pass needs a second copy of every value with its gene and group: about 9 GB more for K562, against "memory as small as possible" |
 | Keep vs-rest reference statistics (pct2, mean2) implicit (total minus the group) | saves 8 of 24 output bytes per gene and comparison: 140 MB at K562's 2,057 comparisons, a few MB at an MSP round's 56-135; the mean would come from rounded floats instead of integer sums. Not worth an output-format change unless thousands of comparisons become a real use |
 | AVX-512 conflict detection / scatter for the histograms | slow on Skylake-SP and Zen 4 (plan); the histograms are not the bottleneck |
+| Pass 0 inside the copy (read each index once: pass 0 reads 4 bytes a value, 1.13 s of K562 OVR's 7.1 s at 1 thread, 0.05-0.07 s of 0.33-0.47 s at 32) | a scattered store needs its gene's offset, which needs every thread's count of that gene in the block first. Fused, each thread would stage its share of the block (level and gene, about 6 bytes a value) and scatter it after the counts: 12 bytes written and read again against 4 read. That stays in cache only for blocks of about a million values, and K562 would then take ~1,000 blocks, each visiting all 310 k rows (~3 x 10^8 row visits) |
 
 ## Head-to-head (illico, scanpy 1.13)
 
