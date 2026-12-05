@@ -242,23 +242,30 @@ def wilcoxon(
         comps = [(int(g), None) for g in np.flatnonzero(sizes)] if comps is None else list(comps)
         where = f"grouping {kk}, comparison" if many else "comparison"
         spans.append((len(target), len(target) + len(comps), comps))
-        sets = {}
+        sets, seen = {}, {}  # seen: a reference as given -> its groups, their cells, their cluster ids
+        sz, gi = sizes.tolist(), gid.tolist()  # Python ints: thousands of comparisons, no numpy scalars per step
         for i, (g, ref) in enumerate(comps):
             g = operator.index(g)
-            if not 0 <= g < nk or sizes[g] == 0:
+            if not 0 <= g < nk or sz[g] == 0:
                 raise ValueError(f"{where} {i}: group {g} has no cells")
             ci = len(target)
-            target.append(gid[g])
-            n1.append(sizes[g])
+            target.append(gi[g])
+            n1.append(sz[g])
             if ref is None or (isinstance(ref, str) and ref == "rest"):
                 rest.append(ci)
-                n2.append(total - sizes[g])
+                n2.append(total - sz[g])
             else:
-                refs = [r for r in _as_set(ref) if 0 <= r < nk and sizes[r] > 0]
-                if g in refs:
+                key = ref if isinstance(ref, (int, np.integer, tuple, frozenset)) else None
+                hit = seen.get(key) if key is not None else None
+                if hit is None:
+                    refs = [r for r in _as_set(ref) if 0 <= r < nk and sz[r] > 0]
+                    hit = (frozenset(refs), sum(sz[r] for r in refs), tuple(gi[r] for r in refs))
+                    if key is not None:
+                        seen[key] = hit
+                if g in hit[0]:
                     raise ValueError(f"{where} {i}: group {g} is also in its reference")
-                n2.append(int(sizes[refs].sum()) if refs else 0)
-                sets.setdefault(tuple(int(gid[r]) for r in refs), []).append(ci)
+                n2.append(hit[1])
+                sets.setdefault(hit[2], []).append(ci)
             if n2[-1] == 0:
                 raise ValueError(f"{where} {i}: the reference has no cells")
         jobs += sets.items()
