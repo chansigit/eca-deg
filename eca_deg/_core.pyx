@@ -12,6 +12,7 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         const void* indices
         const int64_t* indptr
         int64_t ld
+        cbool on_device
 
     cdef cppclass Tests:
         const int32_t* codes
@@ -87,6 +88,7 @@ def run_engine(dict a, bytes gpu_lib=None):
     m.indices = <const void*><size_t>a["indices"]
     m.indptr = <const int64_t*><size_t>a["indptr"]
     m.ld = a["ld"]
+    m.on_device = a.get("on_device", False)
     t.codes = <const int32_t*><size_t>a["codes"]
     t.n_groups = a["n_groups"]; t.n_comp = a["n_comp"]
     t.n_clusters = a["n_clusters"]

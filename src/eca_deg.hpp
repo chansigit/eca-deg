@@ -14,6 +14,7 @@ struct Matrix {
     const void* indices = nullptr;    // CSR: int32 or int64
     const int64_t* indptr = nullptr;  // CSR: n_rows + 1
     int64_t ld = 0;                   // dense: elements from one row to the next
+    bool on_device = false;           // GPU engine: data and indices on the device (CSR), indptr on the host
 };
 
 struct Tests {
