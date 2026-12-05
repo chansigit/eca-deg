@@ -44,6 +44,7 @@ struct Tests {
     int mode = 0;          // per gene: 0 the cheaper way, 1 walk the entries, 2 count per group (tests)
     // Tuning (benchmarks): 0 = the value tuned for this build (ED_PF, ED_PL, COUNT_WEIGHT in engine.cpp)
     int prefetch_rows = 0, prefetch_lines = 0, count_weight = 0;
+    bool keep_device = false;  // GPU engine: hand its copies of the results to the caller (Out::device)
 };
 
 // Results, gene-major: element [gene * n_comp + comparison].
@@ -53,6 +54,7 @@ struct Out {
     int32_t* nz2 = nullptr;  // nonzero cells in the reference
     float* mean1 = nullptr;  // mean of the levels / levels_per_unit
     float* mean2 = nullptr;
+    void* device[5] = {};  // GPU engine with keep_device: z, nz1, nz2, mean1, mean2 on the device (free: gpu_free)
 };
 
 // Error bits a kernel returns.
@@ -67,6 +69,7 @@ struct TableIn {  // the engine's results (gene-major: [gene * ld + comparison])
     int64_t n_genes, n_comp, k;
     int64_t ld;  // elements from one gene to the next (n_comp, or more for a slice of a wider result)
     int n_threads;
+    bool on_device = false;  // GPU table: z, nz1, nz2, mean1 and mean2 on the device (n1, n2 on the host)
 };
 struct TableOut {  // [n_comp][k]
     int32_t* gene;
@@ -82,5 +85,8 @@ const char* kernel_name();
 void run(const Matrix&, const Tests&, const Out&);  // throws std::invalid_argument / std::bad_alloc
 // The GPU engine (src/gpu.cu) from the shared library at lib_path: same results; also std::runtime_error.
 void run_gpu(const char* lib_path, const Matrix&, const Tests&, const Out&);
+// The result table on the GPU, the same bytes as table(); and the release of Out::device arrays.
+void table_gpu(const char* lib_path, const TableIn&, const TableOut&);
+void gpu_free(const char* lib_path, void* p);
 
 }  // namespace ed

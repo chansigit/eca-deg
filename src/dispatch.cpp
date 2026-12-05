@@ -82,16 +82,35 @@ void check(int err) {
 
 void run(const Matrix& m, const Tests& t, const Out& o) { check(choose()->fn(m, t, o)); }
 
-void run_gpu(const char* lib_path, const Matrix& m, const Tests& t, const Out& o) {
-    using GpuFn = int (*)(const Matrix*, const Tests*, const Out*, char*, int);
+namespace {
+void* gpu_sym(const char* lib_path, const char* name) {
     void* h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);  // stays loaded; a second dlopen returns the same handle
     if (!h) throw std::runtime_error(std::string("eca-deg GPU library: ") + dlerror());
-    const auto fn = reinterpret_cast<GpuFn>(dlsym(h, "ed_gpu_run"));
-    if (!fn) throw std::runtime_error("eca-deg GPU library: no ed_gpu_run");
-    char msg[512] = {0};
-    const int err = fn(&m, &t, &o, msg, sizeof msg);
+    void* f = dlsym(h, name);
+    if (!f) throw std::runtime_error(std::string("eca-deg GPU library: no ") + name);
+    return f;
+}
+void gpu_check(int err, const char* msg) {
     if (err & E_GPU) throw std::runtime_error(std::string("eca-deg GPU: ") + msg);
     check(err);
+}
+}  // namespace
+
+void run_gpu(const char* lib_path, const Matrix& m, const Tests& t, const Out& o) {
+    using Fn = int (*)(const Matrix*, const Tests*, const Out*, char*, int);
+    char msg[512] = {0};
+    gpu_check(reinterpret_cast<Fn>(gpu_sym(lib_path, "ed_gpu_run"))(&m, &t, &o, msg, sizeof msg), msg);
+}
+
+void table_gpu(const char* lib_path, const TableIn& in, const TableOut& out) {
+    using Fn = int (*)(const TableIn*, const TableOut*, char*, int);
+    char msg[512] = {0};
+    gpu_check(reinterpret_cast<Fn>(gpu_sym(lib_path, "ed_gpu_table"))(&in, &out, msg, sizeof msg), msg);
+}
+
+void gpu_free(const char* lib_path, void* p) {
+    using Fn = void (*)(void*);
+    reinterpret_cast<Fn>(gpu_sym(lib_path, "ed_gpu_free"))(p);
 }
 
 }  // namespace ed

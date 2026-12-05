@@ -37,6 +37,7 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         cbool profile
         int mode
         int prefetch_rows, prefetch_lines, count_weight
+        cbool keep_device
 
     cdef cppclass Out:
         double* z
@@ -44,6 +45,7 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         int32_t* nz2
         float* mean1
         float* mean2
+        void* device[5]
 
     cdef cppclass TableIn:
         const double* z
@@ -55,6 +57,7 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
         const int64_t* n2
         int64_t n_genes, n_comp, k, ld
         int n_threads
+        cbool on_device
 
     cdef cppclass TableOut:
         int32_t* gene
@@ -69,6 +72,8 @@ cdef extern from "eca_deg.hpp" namespace "ed" nogil:
     const char* kernel_name() except +
     void run(const Matrix&, const Tests&, const Out&) except +
     void run_gpu(const char*, const Matrix&, const Tests&, const Out&) except +
+    void table_gpu(const char*, const TableIn&, const TableOut&) except +
+    void gpu_free(const char*, void*) except +
 
 
 def engine_name():
@@ -76,7 +81,8 @@ def engine_name():
 
 
 def run_engine(dict a, bytes gpu_lib=None):
-    """gpu_lib: the path of _gpu.so to run on the GPU; None: the CPU engine."""
+    """gpu_lib: the path of _gpu.so to run on the GPU; None: the CPU engine. Returns the device addresses of the
+    results (z, nz1, nz2, mean1, mean2) when the GPU engine kept them (keep_device), else None."""
     cdef Matrix m
     cdef Tests t
     cdef Out o
@@ -105,6 +111,7 @@ def run_engine(dict a, bytes gpu_lib=None):
     t.tie_correct = a["tie_correct"]; t.levels_per_unit = a["levels_per_unit"]
     t.n_threads = a["n_threads"]; t.block_entries = a["block_entries"]; t.profile = a["profile"]; t.mode = a["mode"]
     t.prefetch_rows = a["prefetch_rows"]; t.prefetch_lines = a["prefetch_lines"]; t.count_weight = a["count_weight"]
+    t.keep_device = a.get("keep_device", False)
     o.z = <double*><size_t>a["z"]
     o.nz1 = <int32_t*><size_t>a["nz1"]
     o.nz2 = <int32_t*><size_t>a["nz2"]
@@ -118,9 +125,13 @@ def run_engine(dict a, bytes gpu_lib=None):
             run(m, t, o)
         else:
             run_gpu(lib, m, t, o)
+    if lib != NULL and t.keep_device:
+        return tuple(<size_t>o.device[i] for i in range(5))
+    return None
 
 
-def make_table(dict a):
+def make_table(dict a, bytes gpu_lib=None):
+    """gpu_lib: build it on the GPU from results on the device (a["on_device"])."""
     cdef TableIn i
     cdef TableOut o
     i.z = <const double*><size_t>a["z"]
@@ -131,6 +142,7 @@ def make_table(dict a):
     i.n1 = <const int64_t*><size_t>a["n1"]
     i.n2 = <const int64_t*><size_t>a["n2"]
     i.n_genes = a["n_genes"]; i.n_comp = a["n_comp"]; i.k = a["k"]; i.ld = a["ld"]; i.n_threads = a["n_threads"]
+    i.on_device = a.get("on_device", False)
     o.gene = <int32_t*><size_t>a["gene"]
     o.z = <double*><size_t>a["oz"]
     o.p = <double*><size_t>a["p"]
@@ -138,5 +150,15 @@ def make_table(dict a):
     o.logfc = <double*><size_t>a["logfc"]
     o.pct1 = <double*><size_t>a["pct1"]
     o.pct2 = <double*><size_t>a["pct2"]
+    cdef const char* lib = NULL
+    if gpu_lib is not None:
+        lib = gpu_lib
     with nogil:
-        table(i, o)
+        if lib == NULL:
+            table(i, o)
+        else:
+            table_gpu(lib, i, o)
+
+
+def free_device(bytes gpu_lib, size_t p):
+    gpu_free(gpu_lib, <void*>p)

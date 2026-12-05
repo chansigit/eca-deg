@@ -10,7 +10,7 @@ import os
 
 import numpy as np
 
-from ._core import engine_name, make_table, run_engine
+from ._core import engine_name, free_device, make_table, run_engine
 
 __version__ = "0.1.0"
 __all__ = ["Result", "engine_name", "wilcoxon"]
@@ -18,6 +18,19 @@ __all__ = ["Result", "engine_name", "wilcoxon"]
 
 def _cpus():
     return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+
+
+class _OnDevice:
+    """The GPU engine's results (z, nz1, nz2, mean1, mean2) left on the device for Result.table; freed with the last
+    Result that uses them."""
+
+    def __init__(self, lib, ptrs, ld):
+        self.lib, self.ptrs, self.ld = lib, ptrs, ld
+
+    def __del__(self):
+        for p in self.ptrs:
+            if p:
+                free_device(self.lib, p)
 
 
 def _addr(a):
@@ -285,11 +298,16 @@ def wilcoxon(
     )
     args.update({name: _addr(a) for name, a in arr.items()})
     args.update({name: _addr(a) for name, a in out.items()})
+    args["keep_device"] = gpu_lib is not None
+    dev = None
     if C and ng and joint.shape[0]:
-        run_engine(args, gpu_lib)
+        ptrs = run_engine(args, gpu_lib)
+        if ptrs:
+            dev = _OnDevice(gpu_lib, ptrs, C)
     del keep
     n1, n2 = np.asarray(n1, np.int64), np.asarray(n2, np.int64)
-    res = [Result(comps, n1[a:b], n2[a:b], levels_per_unit, **{n: x[:, a:b] for n, x in out.items()})
+    res = [Result(comps, n1[a:b], n2[a:b], levels_per_unit, device=dev and (dev, a),
+                  **{n: x[:, a:b] for n, x in out.items()})
            for a, b, comps in spans]
     return res if many else res[0]
 
@@ -312,7 +330,7 @@ class Result:
     """Per comparison (rows) and gene (columns): z, pvals, pvals_adj (BH over all genes), logfc, pct1, pct2."""
 
     def __init__(
-        self, comparisons, n1, n2, levels_per_unit, *, z, nz1, nz2, mean1, mean2
+        self, comparisons, n1, n2, levels_per_unit, *, z, nz1, nz2, mean1, mean2, device=None
     ):
         self.comparisons, self.n1, self.n2, self.levels_per_unit = (
             comparisons,
@@ -321,6 +339,7 @@ class Result:
             levels_per_unit,
         )
         self._z, self._nz1, self._nz2, self._m1, self._m2 = z, nz1, nz2, mean1, mean2
+        self._dev = device  # (_OnDevice, first column) of a GPU result
 
     @property
     def z(self):
@@ -359,10 +378,11 @@ class Result:
     def pvals_adj(self):
         return _bh(self.pvals)
 
-    def table(self, top_n=50, full=False, names=None, n_threads=None):
+    def table(self, top_n=50, full=False, names=None, n_threads=None, device=None):
         """Long table: per comparison its genes by z, highest first (ties by gene index); top_n rows, or all.
         pval_adj is Benjamini-Hochberg over all genes of the comparison. With names, the gene column is categorical
-        (its categories the names; plain strings when names repeat)."""
+        (its categories the names; plain strings when names repeat). device: "gpu" builds it on the GPU from the
+        engine's copies there (the same bytes; the default for a result of the GPU engine), "cpu" on the CPU."""
         import pandas as pd
 
         G, C = self._z.shape
@@ -375,8 +395,19 @@ class Result:
         args = dict(z=_addr(self._z), nz1=_addr(self._nz1), nz2=_addr(self._nz2), mean1=_addr(self._m1),
                     mean2=_addr(self._m2), n1=_addr(n1), n2=_addr(n2), n_genes=G, n_comp=C, k=k, ld=ld,
                     n_threads=int(n_threads or _cpus()), gene=_addr(gene), **{n: _addr(a) for n, a in cols.items()})
+        if device not in (None, "cpu", "gpu"):
+            raise ValueError('device must be "cpu" or "gpu"')
+        if device == "gpu" and self._dev is None:
+            raise ValueError('this result has no copy on the GPU (compute it with device="gpu")')
+        gpu = None
+        if self._dev is not None and device != "cpu":
+            dev, a = self._dev
+            gpu = dev.lib
+            z, nz1, nz2, m1, m2 = dev.ptrs
+            args.update(z=z + 8 * a, nz1=nz1 + 4 * a, nz2=nz2 + 4 * a, mean1=m1 + 4 * a, mean2=m2 + 4 * a, ld=dev.ld,
+                        on_device=True)
         if C and k:
-            make_table(args)
+            make_table(args, gpu)
         genes = gene.ravel()
         if names is not None:  # categories, not one string object per row (unless the names repeat)
             names = pd.Index(names)

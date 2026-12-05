@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <mutex>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "eca_deg.hpp"
+#include "emath.hpp"
 
 namespace ed {
 namespace gpu {
@@ -564,7 +566,7 @@ int name_error(const Matrix& M, const std::vector<i64>& perm, i64 ng, double lpu
     return e ? e : E_RANGE;  // E_RANGE: v + 0.5 rounded up to 2^16 at the very edge (as on the CPU)
 }
 
-int run(const Matrix& M, const Tests& T, const Out& O) {
+int run(const Matrix& M, const Tests& T, Out& O) {  // O.device written (keep_device)
     const double t0 = now();
     const i64 R = M.n_rows, ng = M.n_cols;
     const int G = T.n_groups, K = T.n_groupings, C = T.n_comp, NC = T.n_clusters;
@@ -831,6 +833,16 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     download(O.nz2, dnz2.p, no, hb, fr, nthr);
     download(O.mean1, dm1.p, no, hb, fr, nthr);
     download(O.mean2, dm2.p, no, hb, fr, nthr);
+    if (T.keep_device) {  // the caller's now (gpu_free)
+        O.device[0] = dz.p;
+        O.device[1] = dnz1.p;
+        O.device[2] = dnz2.p;
+        O.device[3] = dm1.p;
+        O.device[4] = dm2.p;
+        dz.p = nullptr;
+        dnz1.p = dnz2.p = nullptr;
+        dm1.p = dm2.p = nullptr;
+    }
     mark();
     if (T.profile)
         std::fprintf(stderr,
@@ -843,6 +855,204 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     return 0;
 }
 
+
+// ---- The result table (table.cpp's, the same bytes): per batch of comparisons, keys of |z| and z per gene, two
+// stable segmented sorts (genes by |z| descending, by z descending, ties by gene index), one block per comparison for
+// BH (a reverse scan over the |z| order: each position's block end and the running minimum of p * m / rank over
+// block ends, from 1), then the output rows. emath.hpp's functions, as on the CPU.
+
+__device__ __forceinline__ u64 bits_of(double x) { return static_cast<u64>(__double_as_longlong(x)); }
+__device__ __forceinline__ double of_bits(u64 u) { return __longlong_as_double(static_cast<long long>(u)); }
+
+// keys of comparisons [c0, c0 + B): |z| descending as ascending ~bits(|z|); z descending (-0 as +0) as table.cpp
+__global__ void tkeys_kernel(const double* z, i64 ld, i64 c0, int m, i64 n, u64* ka, u64* kz, int* g1, int* g2,
+                             int* off, int B) {
+    for (i64 i = blockIdx.x * static_cast<i64>(blockDim.x) + threadIdx.x; i < n; i += static_cast<i64>(gridDim.x) * blockDim.x) {
+        const i64 c = i / m;
+        const int g = static_cast<int>(i - c * m);
+        const double v = z[g * ld + c0 + c];
+        ka[i] = ~bits_of(fabs(v));
+        const u64 u = bits_of(v == 0.0 ? 0.0 : v);
+        kz[i] = ~((u >> 63) ? ~u : (u | (u64(1) << 63)));
+        g1[i] = g;
+        g2[i] = g;
+        if (g == 0) off[c] = static_cast<int>(c * m);
+        if (i == n - 1) off[B] = static_cast<int>(n);
+    }
+}
+
+struct QE {  // running minimum of the BH terms, and the nearest block end at or after a position
+    double q;
+    int e;
+};
+struct QEMin {
+    __device__ __forceinline__ QE operator()(const QE& a, const QE& b) const {
+        return {b.q < a.q ? b.q : a.q, b.e < a.e ? b.e : a.e};
+    }
+};
+struct QEPrefix {  // carried from the tile after (positions beyond it)
+    QE run;
+    __device__ QE operator()(QE agg) {
+        const QE old = run;
+        run = QEMin()(old, agg);
+        return old;
+    }
+};
+
+constexpr int BH_IT = 4, BH_TILE = NT * BH_IT;
+__global__ void __launch_bounds__(NT) bh_kernel(const u64* ka, const int* ga, int m, int* pos, int* be, double* pe,
+                                                double* qb) {
+    const i64 base = static_cast<i64>(blockIdx.x) * m;
+    ka += base;
+    ga += base;
+    pos += base;
+    be += base;
+    pe += base;
+    qb += base;
+    for (int r = threadIdx.x; r < m; r += NT) pos[ga[r]] = r;
+    using Scan = cub::BlockScan<QE, NT>;
+    __shared__ typename Scan::TempStorage tmp;
+    const double dm = static_cast<double>(m);
+    QEPrefix pre{{1.0, 0x7fffffff}};
+    for (int t0 = 0; t0 < m; t0 += BH_TILE) {  // t0: reversed position (r = m - 1 - s)
+        QE v[BH_IT];
+        int rr[BH_IT];
+        for (int i = 0; i < BH_IT; ++i) {
+            const int sidx = t0 + threadIdx.x * BH_IT + i, r = m - 1 - sidx;
+            rr[i] = r;
+            v[i] = {em::inf(), 0x7fffffff};
+            if (r < 0) continue;
+            if (r == m - 1 || ka[r + 1] != ka[r]) {
+                const double a = of_bits(~ka[r]);
+                const double p = a != 0.0 ? em::erfc(a * M_SQRT1_2) : 1.0;
+                pe[r] = p;
+                v[i] = {a != 0.0 ? p * dm / static_cast<double>(r + 1) : em::inf(), r};
+            }
+        }
+        Scan(tmp).InclusiveScan(v, v, QEMin(), pre);
+        __syncthreads();
+        for (int i = 0; i < BH_IT; ++i)
+            if (rr[i] >= 0) {
+                qb[rr[i]] = v[i].q;
+                be[rr[i]] = v[i].e;
+            }
+    }
+}
+
+struct TOut {  // device output columns of one batch, [c * k + j]
+    int* gene;
+    double *z, *p, *padj, *logfc, *pct1, *pct2;
+};
+__global__ void tout_kernel(const int* order, const int* pos, const int* be, const double* pe, const double* qb, int m,
+                            i64 k, i64 n, const double* z, const int* nz1, const int* nz2, const float* m1,
+                            const float* m2, i64 ld, i64 c0, const i64* n1, const i64* n2, TOut o) {
+    for (i64 i = blockIdx.x * static_cast<i64>(blockDim.x) + threadIdx.x; i < n; i += static_cast<i64>(gridDim.x) * blockDim.x) {
+        const i64 c = i / k, j = i - c * k, s = c * m;
+        const int g = order[s + j];
+        const int b = be[s + pos[s + g]];
+        const i64 e = g * ld + c0 + c;
+        o.gene[i] = g;
+        o.z[i] = z[e];
+        o.p[i] = pe[s + b];
+        o.padj[i] = qb[s + b];
+        const double e1 = em::expm1(static_cast<double>(m1[e])), e2 = em::expm1(static_cast<double>(m2[e]));
+        o.logfc[i] = em::log2((e1 + 1e-9) / (e2 + 1e-9));
+        o.pct1[i] = nz1[e] / static_cast<double>(n1[c0 + c]);
+        o.pct2[i] = nz2[e] / static_cast<double>(n2[c0 + c]);
+    }
+}
+
+int grid_for(i64 n) { return static_cast<int>(std::min<i64>((n + NT - 1) / NT, 65535)); }
+
+void table(const TableIn& in, const TableOut& out) {
+    if (!in.on_device) throw std::invalid_argument("the GPU table reads the results on the device");
+    const i64 m = in.n_genes, C = in.n_comp, k = in.k, ld = in.ld;
+    const int nthr = in.n_threads > 0 ? in.n_threads : 1;
+    if (C == 0 || k == 0 || m == 0) return;
+    if (m >= (i64(1) << 31) / 2) throw std::invalid_argument("too many genes for the GPU table");
+    std::lock_guard<std::mutex> lock(one_call);
+    HBuf* hb = pinned;
+    const i64 CH = i64(1) << 24;
+    for (int b = 0; b < 2; ++b)
+        if (!hb[b].p) hb[b].alloc(static_cast<size_t>(CH) * sizeof(u32), "pinned host memory");
+    Events ev;
+    // comparisons per batch: what fits in half the free device memory (sort scratch about 24 bytes an element)
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    const double per_cmp = static_cast<double>(m) * (8 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 8 + 24) + static_cast<double>(k) * 52;
+    i64 B = std::max<i64>(1, std::min<i64>({C, static_cast<i64>(0.5 * free_b / per_cmp), ((i64(1) << 31) - 1) / m}));
+    if (const char* e = std::getenv("ECA_DEG_TABLE_BATCH"); e && *e) B = std::max<i64>(1, std::min<i64>(B, std::atol(e)));  // tests
+    DBuf<u64> dka_in, dka, dkz_in, dkz;
+    DBuf<int> dg1, dg2, dga, dorder, dpos, dbe, doff;
+    DBuf<double> dpe, dqb;
+    DBuf<i64> dn1, dn2;
+    const i64 E = B * m, KO = B * k;
+    dka_in.alloc(E, "table keys");
+    dka.alloc(E, "table keys");
+    dkz_in.alloc(E, "table keys");
+    dkz.alloc(E, "table keys");
+    dg1.alloc(E, "table genes");
+    dg2.alloc(E, "table genes");
+    dga.alloc(E, "table genes");
+    dorder.alloc(E, "table genes");
+    dpos.alloc(E, "table positions");
+    dbe.alloc(E, "table block ends");
+    dpe.alloc(E, "table p");
+    dqb.alloc(E, "table q");
+    doff.alloc(B + 1, "table offsets");
+    upload(dn1, in.n1, C, "upload");
+    upload(dn2, in.n2, C, "upload");
+    DBuf<int> ogene;
+    DBuf<double> oz, op, opadj, olf, op1, op2;
+    ogene.alloc(KO, "table output");
+    oz.alloc(KO, "table output");
+    op.alloc(KO, "table output");
+    opadj.alloc(KO, "table output");
+    olf.alloc(KO, "table output");
+    op1.alloc(KO, "table output");
+    op2.alloc(KO, "table output");
+    size_t tb = 0, tb2 = 0;
+    ck(cub::DeviceSegmentedSort::StableSortPairs(nullptr, tb, dka_in.p, dka.p, dg1.p, dga.p, static_cast<int>(E),
+                                                 static_cast<int>(B), doff.p, doff.p + 1),
+       "sort (size)");
+    DBuf<char> tmp;
+    tmp.alloc(static_cast<i64>(tb), "sort scratch");
+    const TOut to{ogene.p, oz.p, op.p, opadj.p, olf.p, op1.p, op2.p};
+    const double* z = in.z;
+    for (i64 c0 = 0; c0 < C; c0 += B) {
+        const i64 nb = std::min(B, C - c0), n = nb * m, no = nb * k;
+        tkeys_kernel<<<grid_for(n), NT>>>(z, ld, c0, static_cast<int>(m), n, dka_in.p, dkz_in.p, dg1.p, dg2.p, doff.p,
+                                          static_cast<int>(nb));
+        ck(cudaGetLastError(), "table keys");
+        tb2 = tb;
+        ck(cub::DeviceSegmentedSort::StableSortPairs(tmp.p, tb2, dka_in.p, dka.p, dg1.p, dga.p, static_cast<int>(n),
+                                                     static_cast<int>(nb), doff.p, doff.p + 1),
+           "sort by |z|");
+        tb2 = tb;
+        ck(cub::DeviceSegmentedSort::StableSortPairs(tmp.p, tb2, dkz_in.p, dkz.p, dg2.p, dorder.p, static_cast<int>(n),
+                                                     static_cast<int>(nb), doff.p, doff.p + 1),
+           "sort by z");
+        bh_kernel<<<static_cast<int>(nb), NT>>>(dka.p, dga.p, static_cast<int>(m), dpos.p, dbe.p, dpe.p, dqb.p);
+        ck(cudaGetLastError(), "table BH");
+        tout_kernel<<<grid_for(no), NT>>>(dorder.p, dpos.p, dbe.p, dpe.p, dqb.p, static_cast<int>(m), k, no, z,
+                                          in.nz1, in.nz2, in.mean1, in.mean2, ld, c0, dn1.p, dn2.p, to);
+        ck(cudaGetLastError(), "table rows");
+        const i64 h = c0 * k;
+        if (c0 == 0) {  // the caller's fresh pages, touched while the first batch runs
+            touch(out.gene, C * k * static_cast<i64>(sizeof(int)), nthr);
+            for (double* a : {out.z, out.p, out.padj, out.logfc, out.pct1, out.pct2})
+                touch(a, C * k * static_cast<i64>(sizeof(double)), nthr);
+        }
+        download(out.gene + h, ogene.p, no, hb, ev, nthr);
+        download(out.z + h, oz.p, no, hb, ev, nthr);
+        download(out.p + h, op.p, no, hb, ev, nthr);
+        download(out.padj + h, opadj.p, no, hb, ev, nthr);
+        download(out.logfc + h, olf.p, no, hb, ev, nthr);
+        download(out.pct1 + h, op1.p, no, hb, ev, nthr);
+        download(out.pct2 + h, op2.p, no, hb, ev, nthr);
+    }
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace ed
@@ -851,11 +1061,28 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
 extern "C" __attribute__((visibility("default"))) int ed_gpu_run(const ed::Matrix* m, const ed::Tests* t,
                                                                  const ed::Out* o, char* msg, int msg_len) {
     try {
-        return ed::gpu::run(*m, *t, *o);
+        return ed::gpu::run(*m, *t, *const_cast<ed::Out*>(o));
     } catch (const std::bad_alloc&) {
         return ed::E_MEMORY;
     } catch (const std::exception& e) {
         std::snprintf(msg, msg_len, "%s", e.what());
         return ed::E_GPU;
     }
+}
+
+extern "C" __attribute__((visibility("default"))) int ed_gpu_table(const ed::TableIn* in, const ed::TableOut* out,
+                                                                   char* msg, int msg_len) {
+    try {
+        ed::gpu::table(*in, *out);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return ed::E_MEMORY;
+    } catch (const std::exception& e) {
+        std::snprintf(msg, msg_len, "%s", e.what());
+        return ed::E_GPU;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void ed_gpu_free(void* p) {
+    if (p) cudaFree(p);
 }

@@ -132,3 +132,24 @@ def test_matrix_on_the_gpu():
     D = cpsp.csr_matrix((cp.asarray(X.data), cp.asarray(X.indices), cp.asarray(X.indptr)), shape=X.shape)
     with pytest.raises(ValueError, match="sorted"):
         eca_deg.wilcoxon(D, codes, device="gpu")
+
+
+def test_table_on_the_gpu(monkeypatch):
+    def check(res, **kw):
+        a, b = res.table(device="cpu", **kw), res.table(**kw)  # a GPU result's table: on the GPU by default
+        for col in a.columns:
+            assert a[col].to_numpy().tobytes() == b[col].to_numpy().tobytes(), (kw, col)
+
+    dense, codes = data(seed=11)  # ties in |z| (repeated genes) and z = 0 (genes without expression)
+    dense = np.hstack([dense, dense[:, :6], dense[:, :3], np.zeros((dense.shape[0], 4), dense.dtype)])
+    res = eca_deg.wilcoxon(sp.csr_matrix(dense), codes, COMPARISONS, device="gpu")
+    for kw in (dict(full=True), dict(top_n=1), dict(top_n=7), dict(top_n=dense.shape[1] - 1)):
+        check(res, **kw)
+    monkeypatch.setenv("ECA_DEG_TABLE_BATCH", "2")  # several batches of comparisons
+    check(res, full=True)
+    check(res, top_n=5)
+    dense, cols, comps = groupings()
+    for r in eca_deg.wilcoxon(sp.csr_matrix(dense), cols, comps, device="gpu"):  # column slices of one result
+        check(r, full=True)
+    with pytest.raises(ValueError, match="no copy on the GPU"):
+        eca_deg.wilcoxon(sp.csr_matrix(dense), cols[:, 0], COMPARISONS).table(device="gpu")
