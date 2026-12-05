@@ -208,6 +208,31 @@ copy per block (from its own start to its end; the block waits for the slowest).
 | Keep vs-rest reference statistics (pct2, mean2) implicit (total minus the group) | saves 8 of 24 output bytes per gene and comparison: 140 MB at K562's 2,057 comparisons, a few MB at an MSP round's 56-135; the mean would come from rounded floats instead of integer sums. Not worth an output-format change unless thousands of comparisons become a real use |
 | AVX-512 conflict detection / scatter for the histograms | slow on Skylake-SP and Zen 4 (plan); the histograms are not the bottleneck |
 
+## Head-to-head (illico, scanpy 1.13)
+
+Rome whole node (EPYC 7502, 32 cores), job 54660879 (12-04), eca-deg 3800981 (before several groupings, the page
+layout and the count-phase products), `bench/job_bench.sh`. Time = the slower of repeats 2 and 3 (the median bug
+fixed in 6558714), memory = peak RSS above the loaded input; eca-deg includes the result table (top 50 with p, BH,
+logFC and fractions). illico: Rust kernels, tie correction on, continuity off; scanpy 1.13 `wilcoxon_illico` with
+`pts`. Fat: one MSP round (globals and locals; illico and scanpy call each local comparison on its subset).
+
+| Task | Threads | eca-deg | illico | scanpy 1.13 |
+|---|---|---|---|---|
+| K562, every group vs the rest (2,058) | 1 | 11.0 s, 0.56 GB | 104 s, 1.2 GB | 231 s, 12.2 GB |
+| | 8 | 2.4 s, 0.56 GB | 17.9 s, 2.4 GB | 71 s, 12.2 GB |
+| | 32 | 0.74 s, 0.56 GB | 19.4 s, 5.0 GB | 55 s, 12.5 GB |
+| K562, every group vs the control (2,057) | 1 | 12.6 s, 0.56 GB | 118 s, 1.2 GB | 182 s, 12.3 GB |
+| | 8 | 1.9 s | 17.6 s, 1.2 GB | 62 s |
+| | 32 | 0.80 s | 6.3 s, 1.3 GB | 52 s, 12.6 GB |
+| Fat r1.0 round (56 comparisons) | 1 | 2.8 s, 0.10 GB | 113 s, 0.13 GB | 185 s, 2.6 GB |
+| | 8 | 0.40 s | 18.5 s, 0.36 GB | 49 s |
+| | 32 | 0.23 s, 0.17 GB | 7.8 s, 0.89 GB | 34 s, 3.2 GB |
+| Fat r2.0 round (90 comparisons) | 1 | 3.4 s, 0.13 GB | 106 s, 0.18 GB | 183 s, 2.6 GB |
+| | 32 | 0.21 s, 0.20 GB | 8.9 s, 0.89 GB | 37 s, 3.3 GB |
+
+eca-deg wins every cell, 7.6x (K562 vs the rest, 8 threads) to 46x (Fat r1.0, 8 threads), with less memory in
+every cell. Import: eca-deg 0.9-1.2 s, illico 2.8 s (7.3 s on first use), scanpy 3.5-4.5 s.
+
 ## Accuracy (against exact, unquantized ranks)
 
 - **Fat**, our engine with ties uncorrected vs eca-rsi's current engine (scanpy Wilcoxon, no tie correction):
