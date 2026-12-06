@@ -714,6 +714,14 @@ The wrapper's own work (run_engine a no-op, `compat-012.8Bvb/overhead.py`, media
 | K562, 2,057 against the control | 25.6 ms | 12.4 | 7.2 | an int: 5.8 |
 | K562, 2,058 against the rest | 10.0 ms (explicit) | 4.5 (explicit) | | `None`: 4.0 |
 
+The release job (54881845, L40S on sh04-01n10, 38 tests passed with each cp312 wheel) timed K562 from device memory
+at 0.256 s with the general wheel and 0.177 s with the image wheel (0.1.1: 0.210-0.216 for both). Their sm_89 code is
+the same instruction for instruction (`cuobjdump -sass`, only the anonymous namespace's name differs). Job 54890787,
+same node, three rounds alternated, median of 5: general 0.257 / 0.265 / 0.265 s, image 0.263 / 0.262 / 0.267,
+0.1.1 0.297 / 0.297 / 0.213. The wheels do not differ; the whole engine moves by ±0.05 s from run to run on that
+shared 4-card node, more than the device path's 0.025 s saving, so the notes give the phase (packing, upload and
+count 0.035 → 0.010 s, job 54835528) and the range.
+
 eca-rsi gets the general gains (3.2-3.4 -> 2.1 ms) without a change. The reference cache only pays when many
 comparisons share one reference; eca-rsi's local comparisons have a reference each, so tuples gain nothing there,
 and lists are not made cache keys (no caller needs it; a tuple or an int is the caller's way).
