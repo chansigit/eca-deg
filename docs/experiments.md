@@ -676,6 +676,23 @@ gene (O(k x block) when many genes tie); (4) GPU scratch by task (no reference-s
 high-level gene pushes every gene to global scratch); (5) the full table's logFC recomputes expm1 of a shared
 reference's mean for every comparison.
 
+## Review before 0.1.2 (12-05)
+
+A review workflow read the changes since 0.1.1 (the Python wrapper, the CPU engine, the GPU fused path) and ran
+what it found against the 0.1.1 and 0.1.2-candidate builds (`review-0.1.2/` in the run directory: a 131-case
+wrapper harness, hashes and ASan builds of the engine, the u128d conversion on 23.76 M values, the ISA check).
+The engine and the GPU path had no defect: the same bytes as 0.1.1 across builds, threads and block sizes, ASan
+clean. One confirmed wrapper bug (both verifiers), fixed with a test (fails before, passes after):
+
+| Finding | Checked | Fix |
+|---|---|---|
+| The per-call reference cache keyed any tuple or frozenset: a reference of 0-d integer arrays (cupy's `tuple(array)`) raised TypeError (unhashable), and `(0.0, 3.0)` after an equal `(0, 3)` hit the cache and passed where it alone raises TypeError | both reproduced; 0.1.1 accepted the 0-d arrays and rejected the floats | only ints, or tuples/frozensets of ints, are cache keys; anything else goes through `_as_set` each time, as in 0.1.1 |
+| One grouping with no excluded cell and no empty group handed the caller's codes to the engine uncopied (a no-copy view when already int32); the engine reads them twice without the GIL | by reading (a caller changing the array from another thread meanwhile) | copied (`astype(np.int32)`, 1.2 MB for K562) |
+
+Not changed: `madvise` is called on kernels before 4.6 too (harmless there, measured); the copy buffer can reach 512 MB
+on the 768-per-row builds (in the notes); the GPU scatter reads the CSR indices a second time without checking them
+again (a concurrent change by the caller is undefined, as for any numpy input).
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the

@@ -93,6 +93,16 @@ def test_a_grouping_of_only_excluded_cells():
     assert outputs(a) == outputs(w(dense, codes)) and b.comparisons == []
 
 
+def test_references_the_cache_does_not_change():
+    """A reference of 0-d integer arrays works (cupy's tuple(array) gives those); a float in a reference is an error
+    even after an equal reference of ints (the per-call reference cache must not let it through)."""
+    dense, codes = data(n=300, g=20, seed=3)
+    plain = outputs(w(dense, codes, [(1, (0, 3))]))
+    assert outputs(w(dense, codes, [(1, (np.array(0), np.array(3)))])) == plain
+    with pytest.raises(TypeError):
+        w(dense, codes, [(2, (0, 3)), (1, (0.0, 3.0))])
+
+
 def test_logfc_where_expm1_overflows():
     """Counts at levels_per_unit 1 can have means above 709: the log fold change is still finite (0 for equal)."""
     r = w(np.array([[800.0], [800.0], [3.0], [0.0]]), [0, 1, 2, 2], [(0, 1), (0, 2), (2, 0)], levels_per_unit=1)

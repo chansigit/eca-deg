@@ -137,7 +137,8 @@ def _joint(cols):
         if c.size and c.min() >= 0:
             cnt = np.bincount(c)
             if cnt.all():  # no cell excluded and no group empty: the groups are the joint groups
-                return np.arange(cnt.size, dtype=np.int64).reshape(-1, 1), np.ascontiguousarray(c, dtype=np.int32)
+                # a copy: the engine reads the codes twice without the GIL, so the caller's array must not change under it
+                return np.arange(cnt.size, dtype=np.int64).reshape(-1, 1), c.astype(np.int32)
         inc = c >= 0
         used = np.zeros(int(c.max(initial=-1)) + 1, bool)
         used[c[inc]] = True
@@ -274,7 +275,9 @@ def wilcoxon(
                 rest.append(ci)
                 n2.append(total - sz[g])
             else:
-                key = ref if isinstance(ref, (int, np.integer, tuple, frozenset)) else None
+                ints = (int, np.integer)  # only plain ints as cache keys: 0-d arrays do not hash, and (0.0, 3.0) == (0, 3)
+                plain = isinstance(ref, (tuple, frozenset)) and all(isinstance(r, ints) for r in ref)
+                key = ref if isinstance(ref, ints) or plain else None
                 hit = seen.get(key) if key is not None else None
                 if hit is None:
                     refs = [r for r in _as_set(ref) if 0 <= r < nk and sz[r] > 0]
