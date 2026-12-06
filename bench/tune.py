@@ -29,7 +29,7 @@ else:
     tasks = {"k562-ovr": None, "k562-ovo": [(g, ic) for g in range(len(meta["cats"])) if g != ic]}
 X = sp.csr_matrix(tuple(np.load(f"{d}/{n}.npy") for n in ("data", "indices", "indptr")), shape=meta["shape"])
 n = X.shape[0]
-default_block = min(max(256 * n, 1 << 24), 1 << 27)
+default_block = None  # the engine's default for this build
 
 settings = [dict(ECA_DEG_PF=pf, ECA_DEG_PL=pl) for pf in (4, 8, 16) for pl in (4, 8, 16)]
 settings += [dict(ECA_DEG_CW=cw) for cw in (1, 2, 3, 4, 6)]

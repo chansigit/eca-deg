@@ -177,8 +177,8 @@ def wilcoxon(
        group, an iterable = those groups. Default: every non-empty group against the rest. With K groupings, a list
        of K such lists (or None).
     n_threads: default the CPUs this process may use. Results do not depend on it.
-    block_entries: values copied per pass (2 bytes each); default 256 per row, between 2^24 and 2^27. Results do not
-       depend on it.
+    block_entries: values copied per pass (2 bytes each); default by CPU build: 768 per row between 2^24 and 2^28, 256
+       per row up to 2^27 on the AVX-512 (Sapphire Rapids class) and Zen 4 builds. Results do not depend on it.
     device: "cpu", or "gpu" for the CUDA engine (the same bytes; needs eca_deg/_gpu.so: in the release wheels; from source
        `bash build_gpu.sh` before installing).
        With "gpu", X may also be a cupyx.scipy.sparse CSR matrix: it is read where it is, on the GPU.
@@ -324,9 +324,9 @@ def wilcoxon(
     )
     if n_threads is None:
         n_threads = _cpus()
-    if block_entries is None:  # long runs per row and pass; the copy buffer stays at 32-256 MB
-        block_entries = min(max(256 * mat["n_rows"], 1 << 24), 1 << 27)
-    if not 1 <= block_entries <= 2**31:  # positions within a block are 32-bit
+    if block_entries is None:  # the engine's default for this CPU's build
+        block_entries = 0
+    elif not 1 <= block_entries <= 2**31:  # positions within a block are 32-bit
         raise ValueError("block_entries must be between 1 and 2^31")
     args = dict(
         mat,

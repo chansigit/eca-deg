@@ -32,8 +32,12 @@ Speed notes for callers (measured in docs/experiments.md):
 - A process whose threads span two or more NUMA domains (a whole two-socket or multi-domain node) runs fastest and
   steadiest under `numactl --interleave=all`: the matrix and the engine's buffers on every domain (Rome, 32
   threads: 0.385 -> 0.343 s; 8 threads: first call 1.49 -> 0.93 s).
-- On Linux kernels before 4.6 numpy does not ask for huge pages; `NUMPY_MADVISE_HUGEPAGE=1` makes a full table of
-  1 GB about 30 % cheaper, counting its release (numpy leaves it off there because compaction was slow on them).
+- The engine puts its own buffers and the results on 2 MB pages where the kernel has them (each page first touched by
+  one thread). The input is the caller's: on Linux kernels before 4.6 numpy does not ask for huge pages, and
+  `NUMPY_MADVISE_HUGEPAGE=1` puts the loaded matrix on them too, which the copy reads faster (K562, Sapphire Rapids:
+  8 threads 0.50 -> 0.44 s, 64 threads 0.088 -> 0.082 s), and makes a full table of 1 GB about 30 % cheaper,
+  counting its release (numpy leaves it off there because compaction was slow on them; a node short of free 2 MB
+  blocks falls back to 4 KB pages by itself).
 
 More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept or dropped, and why.
 

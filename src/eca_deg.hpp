@@ -39,7 +39,7 @@ struct Tests {
     bool tie_correct = true;
     double levels_per_unit = 100.0;
     int n_threads = 1;
-    int64_t block_entries = int64_t(1) << 24;
+    int64_t block_entries = 0;  // 0: the build's default (ED_BPR values per row in engine.cpp)
     bool profile = false;  // phase times to stderr
     int mode = 0;          // per gene: 0 the cheaper way, 1 walk the entries, 2 count per group (tests)
     // Tuning (benchmarks): 0 = the value tuned for this build (ED_PF, ED_PL, COUNT_WEIGHT in engine.cpp)

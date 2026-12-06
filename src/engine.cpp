@@ -20,6 +20,7 @@
 #include <cstring>
 #include <new>
 #include <emmintrin.h>
+#include <sys/mman.h>
 
 #include "eca_deg.hpp"
 
@@ -43,11 +44,27 @@ struct Buf {  // a malloc'ed array; zero-filled on request
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
     ~Buf() { std::free(p); }
-    bool alloc(int64_t count, bool zero) {
+    // huge: on 2 MB pages where the kernel has them (the copy's stream and group starts: a block's write heads and a
+    // group start's entries each touch one 4 KB page per gene, a thousand or more, which the TLB cannot hold); the
+    // kernel falls back to 4 KB pages by itself
+    bool alloc(int64_t count, bool zero, bool huge = false) {
         std::free(p);
+        p = nullptr;
         n = count;
-        p = static_cast<T*>(zero ? std::calloc(count > 0 ? count : 1, sizeof(T))
-                                 : std::malloc((count > 0 ? count : 1) * sizeof(T)));
+        const size_t bytes = static_cast<size_t>(count > 0 ? count : 1) * sizeof(T);
+#ifdef MADV_HUGEPAGE
+        const size_t H = size_t(2) << 20;
+        if (huge && bytes >= H) {
+            const size_t rb = (bytes + H - 1) / H * H;
+            void* q = nullptr;
+            if (posix_memalign(&q, H, rb) != 0) return false;
+            madvise(q, rb, MADV_HUGEPAGE);
+            if (zero) std::memset(q, 0, bytes);
+            p = static_cast<T*>(q);
+            return true;
+        }
+#endif
+        p = static_cast<T*>(zero ? std::calloc(count > 0 ? count : 1, sizeof(T)) : std::malloc(bytes));
         return p != nullptr;
     }
     bool grow_zero(int64_t count) {  // keeps the contents, zero-fills the new part
@@ -64,6 +81,35 @@ struct Buf {  // a malloc'ed array; zero-filled on request
 };
 
 inline int64_t imax(int64_t a, int64_t b) { return a > b ? a : b; }
+
+// First touch of a fresh buffer, each 2 MB piece by one thread (a zero in every 4 KB). On 2 MB pages, when the
+// threads met a page first in the copy or the count, all of them faulted on the same page at once and waited while
+// the kernel cleared it (SPR, 64 threads: copy 0.093 -> 0.119 s, the count of results on huge pages 0.036 -> 0.145
+// s; docs/experiments.md). Only for buffers whose contents are written later or are zeros already.
+void touch_pages(void* base, size_t bytes, int T) {
+    if (!base || bytes == 0) return;
+    const uintptr_t H = uintptr_t(2) << 20, a = reinterpret_cast<uintptr_t>(base), e = a + bytes, a0 = a & ~(H - 1);
+    const int64_t np = static_cast<int64_t>((e - a0 + H - 1) / H);
+#pragma omp parallel for num_threads(T) schedule(static, 1)
+    for (int64_t k = 0; k < np; ++k) {
+        uintptr_t lo = a0 + static_cast<uintptr_t>(k) * H, hi = lo + H;
+        lo = lo < a ? a : lo;
+        hi = hi > e ? e : hi;
+        for (uintptr_t q = lo; q < hi; q = (q & ~uintptr_t(4095)) + 4096) *reinterpret_cast<volatile char*>(q) = 0;
+    }
+}
+
+// The results on 2 MB pages (zeros from numpy, not yet touched): ask for huge pages over the whole 2 MB pieces
+// inside, then touch them one thread per piece. Freeing 563 MB of K562 results took 35 ms on 4 KB pages, 2 ms on
+// 2 MB pages; the count's page faults at 64 threads cost ~10 ms.
+void huge_zeros(void* base, size_t bytes, int T) {
+#ifdef MADV_HUGEPAGE
+    const uintptr_t H = uintptr_t(2) << 20, a = reinterpret_cast<uintptr_t>(base), e = a + bytes;
+    const uintptr_t lo = (a + H - 1) & ~(H - 1), hi = e & ~(H - 1);
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_HUGEPAGE);
+#endif
+    touch_pages(base, bytes, T);
+}
 // a product of two values that fit in 32 bits, written so that the compiler sees it: one vpmuludq per lane where
 // AVX2 has no 64-bit multiply (Rome), instead of three and the shifts of a full 64 x 64 product
 inline uint64_t mulw(uint64_t a, uint64_t b) { return static_cast<uint64_t>(static_cast<uint32_t>(a)) * static_cast<uint32_t>(b); }
@@ -166,6 +212,12 @@ inline u32 level_of(double x, double lpu, int& err) {
 #endif
 #ifndef ED_PL
 #define ED_PL 8
+#endif
+#ifndef ED_BPR  // default block (block_entries 0): ED_BPR values per row, between 2^24 and 2^ED_BMAX. Fewer row visits
+#define ED_BPR 768  // pay on Rome, Milan and Skylake-SP; Sapphire Rapids and Zen 4 want 256 (setup.py)
+#endif
+#ifndef ED_BMAX
+#define ED_BMAX 28
 #endif
 #ifndef ED_PW  // each store of the vector copy prefetches, for writing, its gene's stream ED_PW values further on
 #define ED_PW 32
@@ -854,12 +906,14 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
 
     // 3. blocks of genes: about block_entries entries, and a bounded table of group starts
     const int64_t maxbg = imax(1, (int64_t(1) << 22) / (G + 1));
+    const int64_t bdef = imax(int64_t(ED_BPR) * n, int64_t(1) << 24), bcap = int64_t(1) << ED_BMAX;
+    const int64_t BE = t.block_entries > 0 ? t.block_entries : bdef < bcap ? bdef : bcap;
     Buf<int64_t> blk;
     if (!blk.alloc(ng + 1, false)) return E_MEMORY;
     int64_t nb = 0, acc = 0, maxent = 0, maxg = 0;
     blk[0] = 0;
     for (int64_t j = 0; j < ng; ++j) {
-        if (j > blk[nb] && (acc + tot[j] > t.block_entries || j - blk[nb] >= maxbg)) {
+        if (j > blk[nb] && (acc + tot[j] > BE || j - blk[nb] >= maxbg)) {
             maxent = imax(maxent, acc);
             maxg = imax(maxg, j - blk[nb]);
             blk[++nb] = j;
@@ -876,9 +930,19 @@ int run_t(const Matrix& m, const Tests& t, const Out& o) {
     Buf<int64_t> boff;
     Buf<u32> fill;
     const int64_t FS = (maxg + 1023) / 1024 * 1024;  // u32 per thread: whole 4 KB pages
-    if (!stream.alloc(maxent, false) || !goff.alloc(maxg * (G + 1), false) || !boff.alloc(maxg + 1, false) ||
+    if (!stream.alloc(maxent, false, true) || !goff.alloc(maxg * (G + 1), false, true) || !boff.alloc(maxg + 1, false) ||
         !fill.alloc(static_cast<int64_t>(T) * FS + 1024, false))
         return E_MEMORY;
+    touch_pages(stream.p, static_cast<size_t>(maxent) * sizeof(u16), T);
+    touch_pages(goff.p, static_cast<size_t>(maxg * (G + 1)) * sizeof(u32), T);
+    {
+        const size_t E = static_cast<size_t>(ng) * static_cast<size_t>(t.n_comp);
+        huge_zeros(o.z, E * sizeof(double), T);
+        huge_zeros(o.nz1, E * sizeof(int32_t), T);
+        huge_zeros(o.nz2, E * sizeof(int32_t), T);
+        huge_zeros(o.mean1, E * sizeof(float), T);
+        huge_zeros(o.mean2, E * sizeof(float), T);
+    }
     // each thread's write heads on pages of their own: the hardware prefetcher of the thread before pulled the
     // next thread's heads into its cache, so that thread's stores waited for the line back, from another L3 at
     // great cost (docs/experiments.md, copy across L3 domains); prefetchers do not cross a 4 KB page
