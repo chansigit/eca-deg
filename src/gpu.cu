@@ -14,6 +14,7 @@
 //     the warp's own histogram.
 // Limits of this version: genes below 65,536, fewer than 2^21 included rows, values that fit on the device.
 #include <cuda_runtime.h>
+#include <sys/mman.h>
 #include <omp.h>
 
 #include <cub/cub.cuh>
@@ -558,11 +559,25 @@ int pack_sparse(const V* data, const I* idx, const i64* ptr, const i64* perm, co
 
 double now() { return omp_get_wtime(); }
 
-// The caller's fresh result pages, touched by nthr threads while the device works (the copies then do not fault).
+// The caller's fresh result pages, touched by nthr threads while the device works (the copies then do not fault):
+// on 2 MB pages where the kernel has them, each 2 MB piece by one thread (engine.cpp's huge_zeros, copied: on 2 MB
+// pages, threads meeting one page at once all wait while the kernel clears it).
 void touch(void* p, i64 bytes, int nthr) {
-    char* c = static_cast<char*>(p);
-#pragma omp parallel for num_threads(nthr) schedule(static)
-    for (i64 i = 0; i < bytes; i += 4096) c[i] = 0;
+    if (!p || bytes <= 0) return;
+    const uintptr_t H = uintptr_t(2) << 20, a = reinterpret_cast<uintptr_t>(p), e = a + static_cast<uintptr_t>(bytes),
+                    a0 = a & ~(H - 1);
+#ifdef MADV_HUGEPAGE
+    const uintptr_t lo = (a + H - 1) & ~(H - 1), hi = e & ~(H - 1);
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_HUGEPAGE);
+#endif
+    const i64 np = static_cast<i64>((e - a0 + H - 1) / H);
+#pragma omp parallel for num_threads(nthr) schedule(static, 1)
+    for (i64 k = 0; k < np; ++k) {
+        uintptr_t lo = a0 + static_cast<uintptr_t>(k) * H, hi = lo + H;
+        lo = lo < a ? a : lo;
+        hi = hi > e ? e : hi;
+        for (uintptr_t q = lo; q < hi; q = (q & ~uintptr_t(4095)) + 4096) *reinterpret_cast<volatile char*>(q) = 0;
+    }
 }
 
 std::mutex one_call;              // one call at a time: the pinned buffers are shared
