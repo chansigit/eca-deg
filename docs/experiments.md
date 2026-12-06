@@ -726,6 +726,29 @@ eca-rsi gets the general gains (3.2-3.4 -> 2.1 ms) without a change. The referen
 comparisons share one reference; eca-rsi's local comparisons have a reference each, so tuples gain nothing there,
 and lists are not made cache keys (no caller needs it; a tuple or an int is the caller's way).
 
+## After 0.1.2: the result table and eca-rsi's calls (12-06)
+
+The full table, split (`table.lG2F/` in the run directory; session node, Xeon Gold 5118, avx2 build, 8 threads,
+median of 5): Fat r2.0 globals and locals (3,791,520 rows): C++ table 0.110-0.144 s, the Categorical gene column
+0.011-0.022, the DataFrame 0.001, freeing it 0.03; `table()` 0.121-0.125 s. K562 vs the rest (17,622,654 rows):
+C++ 0.38-0.44 s, Categorical 0.04, freeing 0.13-0.14; `table()` 0.435 s. `NUMPY_MADVISE_HUGEPAGE=1` changed nothing
+on that node (AnonHugePages 4 MB in all: no huge pages to be had). The same C++ table into arrays already touched:
+Fat 0.118 → 0.122 s (pages cost nothing at this size), K562 0.380 → 0.300 s (80 ms of page faults). Fat at 1 / 4
+threads: 0.49-0.55 / 0.17 s.
+
+`perf` of the 1-thread table (Fat): about 30 % gathering the tile's columns from the gene-major results (a tile is
+8 comparisons, so half of each 64-byte line of the 4-byte arrays is read for nothing), 29 % the log fold change (two
+expm1 and a log2 per row), 17 % writing the rows, 12 % the |z| radix sort; erfc little.
+
+eca-rsi's production DEG takes top-50 tables (`ecarsi/stages/common.py`: `compute_deg(..., top_n=50)`), where the
+table is small: Fat, 4 threads (busy session node), engine 1.0-1.4 s per call, top-50 table 0.036-0.060 s. The full
+table matters to callers that keep every gene (benchmarks against rank_genes_groups), not to eca-rsi.
+
+What does matter there: a DEG stage calls the engine four times on the same matrix (r1.0 and r2.0, globals and
+locals: `msp/integrate/deg.py` `compute_deg`), each pass reading, levelling and transposing the whole matrix again.
+One call with both groupings and all four lists (`onecall.py`), Milan dev node (EPYC 7543P), 4 threads, 3 rounds
+alternated: 4 calls 1.350-1.405 s, 1 call 0.484-0.495 s, the same top-50 rows. That change is eca-rsi's.
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the
