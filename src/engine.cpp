@@ -73,6 +73,12 @@ inline u128 f3(int64_t t) {  // t^3 - t, the tie term of t equal values
     return x * x * x - x;
 }
 
+// u128 to double without libgcc's __floatuntidf call (and the spills around it) when q fits 64 bits (N < 2.6 M);
+// both conversions round correctly, so the same double
+inline double u128d(u128 q) {
+    return (q >> 64) == 0 ? static_cast<double>(static_cast<uint64_t>(q)) : static_cast<double>(q);
+}
+
 // z of the rank-sum test from 2U (exact). Variance n_a n_r / 12 * ((N+1) - T / (N (N-1))) with T the sum of tie
 // terms, written as n_a n_r (N^3 - N - T) / (12 N (N-1)) so that all-tied data give exactly 0.
 inline double zscore(int64_t u2, int64_t na, int64_t nr, u128 ties, bool tie) {
@@ -82,7 +88,7 @@ inline double zscore(int64_t u2, int64_t na, int64_t nr, u128 ties, bool tie) {
     u128 q = f3(n);
     if (tie) q -= ties;
     if (q == 0) return 0.0;
-    const double var4 = static_cast<double>(na) * static_cast<double>(nr) * static_cast<double>(q) /
+    const double var4 = static_cast<double>(na) * static_cast<double>(nr) * u128d(q) /
                         (3.0 * static_cast<double>(n) * static_cast<double>(n - 1));
     return static_cast<double>(d) / std::sqrt(var4);
 }
