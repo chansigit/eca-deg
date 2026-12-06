@@ -749,6 +749,21 @@ locals: `msp/integrate/deg.py` `compute_deg`), each pass reading, levelling and 
 One call with both groupings and all four lists (`onecall.py`), Milan dev node (EPYC 7543P), 4 threads, 3 rounds
 alternated: 4 calls 1.350-1.405 s, 1 call 0.484-0.495 s, the same top-50 rows. That change is eca-rsi's.
 
+## A scanpy-compatible front end and PyPI (12-06)
+
+0.1.2's five general wheels are on PyPI (`pip install eca-deg`; on a Milan dev node the installed package picked
+the avx2 build; the cp312 wheel's sha256 matches the release's). `eca_deg.rank_genes_groups(adata, groupby, ...)`
+(0.1.3) takes scanpy's arguments for the Wilcoxon test and writes scanpy's `adata.uns` layout. Checked in
+`tests/test_scanpy.py` against scanpy 1.12.6 (the science image 20261204-3) on 600 cells x 80 genes with values on
+the 0.01 grid, 4 groups with markers and 20 cells without a group: every group against the rest, tie correction
+off and on, BH and Bonferroni; a reference group with a subset of groups; n_genes; rankby_abs with a log1p base of
+2, read from `.raw`; a layer. Per gene the scores are scanpy's to the float32 bit (largest difference 0.0 on the
+first case), pvals and pvals_adj within 1e-6 relative, logfoldchanges within 1e-4, pts and pts_rest equal, params
+equal, and `sc.get.rank_genes_groups_df` reads the result. Genes whose values are all equal: scanpy computes 0/0
+under tie correction and stores 0, eca-deg gives z = 0, the same. Ordering differs only among equal scores (scanpy's
+argpartition order is arbitrary, eca-deg lists them by gene index). The default path takes the rows from
+`Result.table` (the top n_genes per group), rankby_abs and a log1p base from the full arrays.
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the

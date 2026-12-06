@@ -13,9 +13,10 @@ import os
 import numpy as np
 
 from ._core import engine_name, make_table, run_engine
+from ._scanpy import rank_genes_groups
 
-__version__ = "0.1.2"
-__all__ = ["Result", "engine_name", "wilcoxon"]
+__version__ = "0.1.3"
+__all__ = ["Result", "engine_name", "rank_genes_groups", "wilcoxon"]
 
 
 def _cpus():

@@ -27,7 +27,7 @@ res.table(top_n=50, names=var_names)                             # long table, g
   from the table's code: the same bytes as `table()`.
 - Results do not depend on the number of threads (nor on how many OpenMP grants), on the CPU, or on the GPU.
 
-Speed notes for callers (measured in docs/experiments.md):
+Speed notes for callers (measured in [docs/experiments.md](https://github.com/chansigit/eca-deg/blob/main/docs/experiments.md)):
 
 - A process whose threads span two or more NUMA domains (a whole two-socket or multi-domain node) runs fastest and
   steadiest under `numactl --interleave=all`: the matrix and the engine's buffers on every domain (Rome, 32
@@ -39,15 +39,34 @@ Speed notes for callers (measured in docs/experiments.md):
   counting its release (numpy leaves it off there because compaction was slow on them; a node short of free 2 MB
   blocks falls back to 4 KB pages by itself).
 
-More: [docs/experiments.md](docs/experiments.md), every optimization tried, kept or dropped, and why.
+More: [docs/experiments.md](https://github.com/chansigit/eca-deg/blob/main/docs/experiments.md), every optimization tried, kept or dropped, and why.
+
+## scanpy
+
+`eca_deg.rank_genes_groups` takes `scanpy.tl.rank_genes_groups`'s arguments for the Wilcoxon test and writes the
+same `adata.uns["rank_genes_groups"]` (names, scores, pvals, pvals_adj, logfoldchanges, and pts / pts_rest with
+`pts=True`), so `sc.get.rank_genes_groups_df` and the `sc.pl.rank_genes_groups_*` plots read it unchanged:
+
+```python
+import eca_deg
+# sc.tl.rank_genes_groups(adata, "leiden", method="wilcoxon")
+eca_deg.rank_genes_groups(adata, "leiden", n_threads=8)
+```
+
+Arguments: `groupby`, `use_raw`, `groups`, `reference`, `n_genes`, `rankby_abs`, `pts`, `key_added`, `copy`,
+`method` (only `"wilcoxon"`), `corr_method` (`"benjamini-hochberg"` or `"bonferroni"`), `tie_correct` (False, as in
+scanpy), `layer`; and eca-deg's `n_threads`, `device`, `levels_per_unit`. Cells without a group and groups not
+selected are in every "rest", as in scanpy; `adata.uns["log1p"]["base"]` is honoured for the fold changes. On values
+with two decimals the numbers are scanpy's; on other values they differ by the two-decimal rounding of the values
+(see above). Genes with equal scores are listed by their index (scanpy's order among them is arbitrary).
 
 ## Install
 
 ```bash
-pip install eca-deg -f https://github.com/chansigit/eca-deg/releases/expanded_assets/v0.1.2
+pip install eca-deg
 ```
 
-The release has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9
+PyPI and the GitHub releases have wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9
 to 3.13, and carry the GPU engine. Elsewhere build from source (below). `tools/build-wheels.sh` builds the release
 wheels.
 
@@ -59,7 +78,7 @@ scipy matrix in host memory or a `cupyx.scipy.sparse` CSR matrix already on the 
 H100 (compute capability 7.0 to 9.0) and PTX for newer GPUs; a CUDA 12 driver. Limits of this version: at most
 65,536 genes, fewer than 2^21 cells, and the matrix's levels must fit on the GPU. The result table is built on the
 CPU. K562 (310 k cells, 2,058 groups) every group against the rest with the full table, on one L40S: 0.40 s from
-GPU memory, against 1.35-1.50 s for rapids-singlecell's exact Wilcoxon (docs/experiments.md).
+GPU memory, against 1.35-1.50 s for rapids-singlecell's exact Wilcoxon ([docs/experiments.md](https://github.com/chansigit/eca-deg/blob/main/docs/experiments.md)).
 
 ## Build
 
