@@ -296,6 +296,18 @@ def test_table_and_bh():
         assert full[col].to_numpy().tobytes() == getattr(res, attr)[c, g].tobytes(), col
 
 
+def test_table_by_rank_is_the_transpose():
+    """_make(by_rank=True) (rank_genes_groups' layout, a row per rank) writes the same values as the default layout."""
+    dense, codes = data(seed=9)
+    res = eca_deg.wilcoxon(sp.csr_matrix(dense), codes, COMPARISONS)
+    for k in (1, 7, dense.shape[1]):
+        a, b = res._make(k, 3), res._make(k, 3, by_rank=True)
+        for x, y in zip((a[0][n] for n in sorted(a[0])), (b[0][n] for n in sorted(b[0]))):
+            assert y.shape == x.T.shape and np.array_equal(x.T, y)
+        for x, y in zip(a[1:], b[1:]):
+            assert np.array_equal(x.T, y)
+
+
 def test_table_ties_and_zeros():
     """Duplicated genes tie in |z| and all-zero genes have z = 0: the table's BH skips both (same result)."""
     dense, codes = data(seed=11)

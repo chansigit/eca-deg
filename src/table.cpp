@@ -6,6 +6,7 @@
 // block (statsmodels' fdr_bh). With k < m only the head of the |z| order whose p can still lower an output's q is
 // evaluated: a term p * m / rank is at least p, so positions with p above every output's own term change nothing.
 #include <omp.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <cmath>
@@ -67,6 +68,26 @@ void sort_kv(uint64_t* key, int32_t* idx, uint64_t* kt, int32_t* it, uint32_t* c
     }
 }
 
+// The outputs (numpy's fresh pages) on 2 MB pages where the kernel has them, each 2 MB piece first touched by one
+// thread before the rows are written (engine.cpp's huge_zeros, copied: this file is compiled for baseline x86-64
+// only). Rank-major rows (by_rank) touch every page from every thread; there the faults cost as much as the writes.
+void prefault(void* base, size_t bytes, int T) {
+    if (!base || bytes == 0) return;
+    const uintptr_t H = uintptr_t(2) << 20, a = reinterpret_cast<uintptr_t>(base), e = a + bytes, a0 = a & ~(H - 1);
+#ifdef MADV_HUGEPAGE
+    const uintptr_t lo = (a + H - 1) & ~(H - 1), hi = e & ~(H - 1);
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_HUGEPAGE);
+#endif
+    const int64_t np = static_cast<int64_t>((e - a0 + H - 1) / H);
+#pragma omp parallel for num_threads(T) schedule(static, 1)
+    for (int64_t k = 0; k < np; ++k) {
+        uintptr_t lo = a0 + static_cast<uintptr_t>(k) * H, hi = lo + H;
+        lo = lo < a ? a : lo;
+        hi = hi > e ? e : hi;
+        for (uintptr_t q = lo; q < hi; q = (q & ~uintptr_t(4095)) + 4096) *reinterpret_cast<volatile char*>(q) = 0;
+    }
+}
+
 inline uint64_t bits(double x) {
     uint64_t u;
     std::memcpy(&u, &x, 8);
@@ -89,6 +110,10 @@ void table(const TableIn& in, const TableOut& out) {
     // no more threads than tiles (each thread's work space is ~100 bytes per gene); an allocation failure inside the
     // parallel region must not leave it as an exception (that ends the process): it is raised after the region
     const int nthr = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(in.n_threads > 0 ? in.n_threads : 1, tiles)));
+    const size_t rows = static_cast<size_t>(C * k);
+    const int pt = static_cast<int>(std::max<int64_t>(1, in.n_threads));
+    for (double* x : {out.z, out.p, out.padj, out.logfc, out.pct1, out.pct2}) prefault(x, rows * sizeof(double), pt);
+    for (int32_t* x : {out.gene, out.comp, out.rank}) prefault(x, rows * sizeof(int32_t), pt);
     int oom = 0;
 #pragma omp parallel num_threads(nthr) reduction(| : oom)
     {
@@ -100,10 +125,18 @@ void table(const TableIn& in, const TableOut& out) {
         std::vector<int32_t> n1t, n2t;
         std::vector<double> lf;
         std::vector<uint32_t> cnt;
+        // by_rank: the tile's rows, then written out rank by rank, a cache line of each output at a time (written
+        // straight, each row went to another line: K562's full table 0.30 -> 0.60 s at 8 threads)
+        struct Row {
+            double z, p, padj, logfc, pct1, pct2;
+            int32_t gene;
+        };
+        std::vector<Row> rb;
         try {
             order.resize(m + 1), ga.resize(m), it.resize(m), pos.resize(m), be.resize(m), ka.resize(m), kt.resize(m);
             zt.resize(TB * m), q.resize(m), pb.resize(m), cnt.resize(4 << 11);
             if (wide) m1t.resize(TB * m), m2t.resize(TB * m), n1t.resize(TB * m), n2t.resize(TB * m), lf.resize(m);
+            if (out.by_rank) rb.resize(TB * k);
         } catch (const std::bad_alloc&) {
             oom = 1;
         }
@@ -200,28 +233,46 @@ void table(const TableIn& in, const TableOut& out) {
                 const double n1 = static_cast<double>(in.n1[c]), n2 = static_cast<double>(in.n2[c]);
                 if (wide) lfc(m1t.data() + i * m, m2t.data() + i * m, lf.data(), m);
                 for (int64_t r = 0; r < k; ++r) {
-                    const int64_t g = order[r], e = g * in.ld + c, o = c * k + r;
-                    const int64_t b = be[pos[g]];
-                    out.gene[o] = static_cast<int32_t>(g);
-                    out.z[o] = z[g];
-                    out.p[o] = pb[b];
-                    out.padj[o] = q[b];
-                    const int64_t et = i * m + g;
+                    const int64_t g = order[r], e = g * in.ld + c, b = be[pos[g]], et = i * m + g;
                     const int32_t c1 = wide ? n1t[et] : in.nz1[e], c2 = wide ? n2t[et] : in.nz2[e];
-                    if (wide) {
-                        out.logfc[o] = lf[g];
-                    } else {
-                        out.logfc[o] = em::logfc(in.mean1[e], in.mean2[e]);
+                    const Row w{z[g], pb[b], q[b], wide ? lf[g] : em::logfc(in.mean1[e], in.mean2[e]), c1 / n1, c2 / n2,
+                                static_cast<int32_t>(g)};
+                    if (out.by_rank) {
+                        rb[i * k + r] = w;
+                        continue;
                     }
-                    out.pct1[o] = c1 / n1;
-                    out.pct2[o] = c2 / n2;
+                    const int64_t o = c * k + r;
+                    out.gene[o] = w.gene;
+                    out.z[o] = w.z;
+                    out.p[o] = w.p;
+                    out.padj[o] = w.padj;
+                    out.logfc[o] = w.logfc;
+                    out.pct1[o] = w.pct1;
+                    out.pct2[o] = w.pct2;
                 }
-                if (out.comp)  // by the threads that write the rows: numpy's repeat and tile were serial
+                if (out.comp && !out.by_rank)  // by the threads that write the rows: numpy's repeat and tile were serial
                     for (int64_t r = 0; r < k; ++r) {
                         out.comp[c * k + r] = static_cast<int32_t>(c);
                         out.rank[c * k + r] = static_cast<int32_t>(r);
                     }
             }
+            if (out.by_rank)
+                for (int64_t r = 0; r < k; ++r)
+                    for (int64_t i = 0; i < nt; ++i) {
+                        const Row& w = rb[i * k + r];
+                        const int64_t o = r * C + c0 + i;
+                        out.gene[o] = w.gene;
+                        out.z[o] = w.z;
+                        out.p[o] = w.p;
+                        out.padj[o] = w.padj;
+                        out.logfc[o] = w.logfc;
+                        out.pct1[o] = w.pct1;
+                        out.pct2[o] = w.pct2;
+                        if (out.comp) {
+                            out.comp[o] = static_cast<int32_t>(c0 + i);
+                            out.rank[o] = static_cast<int32_t>(r);
+                        }
+                    }
         }
     }
     if (oom) throw std::bad_alloc();

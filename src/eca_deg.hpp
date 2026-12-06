@@ -68,10 +68,11 @@ struct TableIn {  // the engine's results (gene-major: [gene * ld + comparison])
     int64_t ld;  // elements from one gene to the next (n_comp, or more for a slice of a wider result)
     int n_threads;
 };
-struct TableOut {  // [n_comp][k]
+struct TableOut {  // [n_comp][k], or [k][n_comp] with by_rank (scanpy's layout: a record per rank)
     int32_t* gene;
     double *z, *p, *padj, *logfc, *pct1, *pct2;
     int32_t *comp = nullptr, *rank = nullptr;  // each row's comparison and rank (optional)
+    bool by_rank = false;
 };
 void table(const TableIn&, const TableOut&);
 // out[g] = log2((expm1(a[g]) + 1e-9) / (expm1(b[g]) + 1e-9)) in the CPU build dispatch.cpp picks (src/vmath.cpp)

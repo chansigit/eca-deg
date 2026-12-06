@@ -5,6 +5,10 @@ it as they read scanpy's own."""
 import numpy as np
 
 
+class _Interface:  # holds an array interface and its array
+    pass
+
+
 def rank_genes_groups(
     adata,
     groupby,
@@ -89,33 +93,45 @@ def rank_genes_groups(
 
     G, C = len(var_names), len(tested)
     k = G if n_genes is None else max(0, min(int(n_genes), G))
+    # every array (k, C): a row per rank, a column per tested group, as scanpy's records
     if rankby_abs:  # by |z|, ties by gene index; the values from the attributes (one full table)
-        gene = np.argsort(-np.abs(r.z), axis=1, kind="stable")[:, :k]
-        take = lambda a: np.take_along_axis(a, gene, axis=1)  # noqa: E731
+        gene = np.argsort(-np.abs(r.z.T), axis=0, kind="stable")[:k]
+        take = lambda a: np.take_along_axis(a.T, gene, axis=0)  # noqa: E731
         scores, p, padj, lfc = take(r.z), take(r.pvals), take(r.pvals_adj), take(r.logfc)
     else:
-        t = r.table(top_n=k, full=k == G, n_threads=n_threads)
-        col = lambda c: t[c].to_numpy().reshape(C, k)  # noqa: E731
-        gene, scores, p, padj, lfc = col("gene"), col("z"), col("pval"), col("pval_adj"), col("logfc")
+        cols, gene, _, _ = r._make(k, n_threads, rows=False, by_rank=True)  # table()'s columns, without the frame
+        scores, p, padj, lfc = cols["oz"], cols["p"], cols["padj"], cols["logfc"]
     if corr_method == "bonferroni":
         padj = np.minimum(p * G, 1.0)
     base = adata.uns.get("log1p", {}).get("base")
     if base is not None:  # scanpy's expm1 in that base
-        e = lambda m: np.expm1(np.take_along_axis(m, gene, axis=1).astype(np.float64) * np.log(base))  # noqa: E731
+        e = lambda m: np.expm1(np.take_along_axis(m.T, gene, axis=0).astype(np.float64) * np.log(base))  # noqa: E731
         lfc = np.log2((e(r.mean1) + 1e-9) / (e(r.mean2) + 1e-9))
     gene_names = np.asarray(var_names, dtype=object)
 
-    def rec(a, dtype):
-        return np.rec.fromarrays([np.asarray(a[c], dtype=dtype) for c in range(C)], names=tested)
+    def rec(t, dtype):
+        # t (k, C) as k records of C fields: the same bytes, seen through the structured dtype. np.rec.fromarrays
+        # (scanpy's way, through pandas) took 1.5 s for K562's 17.6 M names, most of it numpy filling every object
+        # field of a new array with None one field at a time. numpy's view() refuses object dtypes; the array
+        # interface takes them ("O" is in its specification), and the view keeps t, which owns the references.
+        t = np.ascontiguousarray(t, dtype=dtype)
+        dt = np.dtype([(g, t.dtype) for g in tested])
+        if not dt.hasobject:
+            return t.view(dt).reshape(-1).view(np.recarray)
+        hold = _Interface()
+        hold.base = t
+        hold.__array_interface__ = {"shape": (t.shape[0],), "typestr": f"|V{dt.itemsize}", "descr": dt.descr,
+                                    "data": (t.ctypes.data, False), "version": 3}
+        return np.asarray(hold).view(np.recarray)
 
     res = {
         "params": dict(groupby=groupby, reference=reference, method="wilcoxon", use_raw=use_raw, layer=layer,
                        corr_method=corr_method, tie_correct=tie_correct, engine=f"eca-deg {__version__}"),
-        "names": rec(gene_names[gene], "O"),
-        "scores": rec(scores, "float32"),
-        "pvals": rec(p, "float64"),
-        "pvals_adj": rec(padj, "float64"),
-        "logfoldchanges": rec(lfc, "float32"),
+        "names": rec(gene_names[gene], object),
+        "scores": rec(scores, np.float32),
+        "pvals": rec(p, np.float64),
+        "pvals_adj": rec(padj, np.float64),
+        "logfoldchanges": rec(lfc, np.float32),
     }
     if pts:
         pct1, pct2 = r.pct1, r.pct2

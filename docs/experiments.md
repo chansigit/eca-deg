@@ -764,6 +764,33 @@ under tie correction and stores 0, eca-deg gives z = 0, the same. Ordering diffe
 argpartition order is arbitrary, eca-deg lists them by gene index). The default path takes the rows from
 `Result.table` (the top n_genes per group), rankby_abs and a log1p base from the full arrays.
 
+### rank_genes_groups on K562: building scanpy's records (12-06)
+
+K562 every group against the rest with every gene (scanpy's default `n_genes=None`: 2,058 groups x 8,563 genes =
+17.6 M rows), 8 threads, on the session's node (sh02-08n56, 16 CPUs shared with other sessions: the engine's own
+time swings 1.6-2.8 s there). The first version took 4.2-5.2 s, the engine 1.6-2.3 s of it. cProfile of one call
+(4.48 s): engine 1.90, `np.empty` 0.92, field assignment 0.90, the table 0.36, the rest 0.41 s.
+
+- `np.rec.fromarrays` (what scanpy does, through pandas' `to_records`) took 1.55 s for the names; an empty array
+  filled field by field 0.54 s (the take 0.25, the assignment 0.29), but `np.empty` of a structured array with
+  2,058 object fields costs 0.9 s by itself: numpy sets every object field of every record to None, field by field.
+- Filling in blocks of rows (64, 256, 1024 rows, all fields per block): 1.48-1.62 s, no gain: the cost is not the
+  stride. Dropped.
+- Kept: the records as a view of a (k, C) array (C fields of one type are the same bytes as k rows of C values).
+  numpy's `view()` refuses object dtypes; the array interface takes them (`O` is in its specification), the view
+  keeps the array that owns the references. Floats: a transposed copy and a view 0.15 s against 0.19 s.
+- The four transposed copies then cost 1.28 s (numpy's transpose, 0.5 GB/s): the table writes the rank-major layout
+  itself (`_make(by_rank=True)`, internal). Written straight, every row of a comparison goes to another cache line:
+  the table alone (K562 full, 8 threads) 0.36-0.38 -> 0.74-0.83 s on fresh pages, 0.30 -> 0.60 s on touched ones.
+  Kept: each thread buffers its tile's rows (8 comparisons, 56 bytes a row) and writes them out rank by rank:
+  0.59-0.64 s fresh, 0.41-0.52 touched. The rest were page faults (every thread touches every page): kept, the
+  outputs first touched on 2 MB pages one thread per piece before the rows (engine.cpp's huge_zeros), for both
+  layouts: default 0.31-0.34 s fresh (was 0.36-0.38), by_rank 0.45-0.47 s. What is left of the difference: a row of
+  2,058 values is not a multiple of a cache line, so the tile's 8 values straddle two lines; scanpy's records have no
+  padding.
+- After: rank_genes_groups 2.76 s with the engine 1.94 s, 0.82 s around it (was 2.6 s): the table 0.43, the names'
+  take 0.25 (17.6 M references), the casts 0.08.
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the

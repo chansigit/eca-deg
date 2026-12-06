@@ -427,17 +427,18 @@ class Result:
         """Benjamini-Hochberg over all genes of each comparison."""
         return self._all_genes()["padj"]
 
-    def _make(self, k, n_threads, rows=True):
+    def _make(self, k, n_threads, rows=True, by_rank=False):
         G, C = self._z.shape
-        cols = {name: np.empty((C, k)) for name in ("oz", "p", "padj", "logfc", "pct1", "pct2")}
-        gene = np.empty((C, k), np.int32)
-        comp, rank = (np.empty((C, k), np.int32) for _ in range(2)) if rows else (None, None)
+        shape = (k, C) if by_rank else (C, k)  # by_rank: a row per rank, a column per comparison
+        cols = {name: np.empty(shape) for name in ("oz", "p", "padj", "logfc", "pct1", "pct2")}
+        gene = np.empty(shape, np.int32)
+        comp, rank = (np.empty(shape, np.int32) for _ in range(2)) if rows else (None, None)
         n1 = np.ascontiguousarray(self.n1, np.int64)
         n2 = np.ascontiguousarray(self.n2, np.int64)
         ld = self._z.strides[0] // self._z.itemsize if G else C  # a slice of a wider result: one row per gene
         args = dict(z=_addr(self._z), nz1=_addr(self._nz1), nz2=_addr(self._nz2), mean1=_addr(self._m1),
                     mean2=_addr(self._m2), n1=_addr(n1), n2=_addr(n2), n_genes=G, n_comp=C, k=k, ld=ld,
-                    n_threads=int(n_threads or _cpus()), gene=_addr(gene), comp=_addr(comp), rank=_addr(rank),
+                    n_threads=int(n_threads or _cpus()), gene=_addr(gene), comp=_addr(comp), rank=_addr(rank), by_rank=by_rank,
                     **{n: _addr(a) for n, a in cols.items()})
         if C and k:
             make_table(args)
