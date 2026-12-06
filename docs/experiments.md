@@ -819,6 +819,14 @@ time swings 1.6-2.8 s there). The first version took 4.2-5.2 s, the engine 1.6-2
 - After: rank_genes_groups 2.76 s with the engine 1.94 s, 0.82 s around it (was 2.6 s): the table 0.43, the names'
   take 0.25 (17.6 M references), the casts 0.08.
 
+### Table tiles of 16 comparisons (12-06, dropped)
+
+Tiles of 16 comparisons instead of 8 (the tile's 4-byte columns read as whole cache lines), K562 every group vs the
+rest, Milan dev node (EPYC 7543P), 4 threads, table only, median of 5, two builds of main alternated over 3 rounds
+(`tb16.YJzc/`), same hashes: full table 0.360-0.368 -> 0.369-0.372 s, rank-major full table 0.523-0.532 ->
+0.498-0.510 s, top 50 0.089-0.090 -> 0.085-0.086 s. Under 5 % where it gains and a loss on the default full table:
+dropped, TB stays 8. At 4 threads the full table (0.36 s) is a quarter of the engine's call (1.54-1.59 s).
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the
