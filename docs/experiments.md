@@ -609,6 +609,34 @@ logFC and fractions). illico: Rust kernels, tie correction on, continuity off; s
 eca-deg wins every cell, 7.6x (K562 vs the rest, 8 threads) to 46x (Fat r1.0, 8 threads), with less memory in
 every cell. Import: eca-deg 0.9-1.2 s, illico 2.8 s (7.3 s on first use), scanpy 3.5-4.5 s.
 
+### Rome again with 0.1.2 (12-06)
+
+Job 54922384 (sh03-01n02, the same CPU; the first try, 54921670, died on import: a snapshot made from the image
+wheel without its `eca_deg.libs/`, the bundled libgomp). eca-deg 0.1.2 (ad305eb, image wheel, znver2 build) with
+the same scripts; illico and scanpy are 12-04's (not rerun here; the Sapphire Rapids job runs illico again).
+
+| Task | Threads | eca-deg 0.1.2 | eca-deg 3800981 | illico |
+|---|---|---|---|---|
+| K562, every group vs the rest | 1 | 6.5 s, 0.88 GB | 11.0 s, 0.56 GB | 104 s, 1.2 GB |
+| | 8 | 1.30 s, 0.88 GB | 2.4 s, 0.56 GB | 17.9 s, 2.4 GB |
+| | 32 | 0.455 s, 0.88 GB | 0.74 s, 0.56 GB | 19.4 s, 5.0 GB |
+| K562, every group vs the control | 1 | 9.0 s (first call 7.5), 0.88 GB | 12.6 s, 0.56 GB | 118 s, 1.2 GB |
+| | 8 | 1.35 s, 0.88 GB | 1.9 s | 17.6 s, 1.2 GB |
+| | 32 | 0.51 s, 0.88 GB | 0.80 s | 6.3 s, 1.3 GB |
+| Fat r1.0 round | 1 | 1.41 s, 0.18 GB | 2.8 s, 0.10 GB | 113 s, 0.13 GB |
+| | 8 | 0.236 s, 0.18 GB | 0.40 s | 18.5 s, 0.36 GB |
+| | 32 | 0.151 s, 0.19 GB | 0.23 s, 0.17 GB | 7.8 s, 0.89 GB |
+| Fat r2.0 round | 1 | 1.80 s, 0.21 GB | 3.4 s, 0.13 GB | 106 s, 0.18 GB |
+| | 8 | 0.282 s, 0.22 GB | 0.47 s | 18.2 s, 0.38 GB |
+| | 32 | 0.141 s, 0.22 GB | 0.21 s, 0.20 GB | 8.9 s, 0.89 GB |
+
+0.1.2 is 1.4-2.0x faster than 3800981 in every cell, 12x (K562 vs the control, 32 threads) to 80x (Fat r1.0, 1
+thread) faster than illico. Both Fat clusterings in one call, 32 threads: 0.118-0.152 s against 0.28 s for two
+calls. Memory: lower than illico's in every K562 cell, but no longer in Fat at 1 thread (0.18 against 0.13 GB,
+0.21 against 0.18 GB): the znver2 build's copy blocks of 768 values per row (0.1.2) take 123 MB at Fat's 79,933
+rows where 256 per row took 41 MB, the +81 MB measured. That is the trigger docs/future-work.md names for a block
+rule from a byte budget.
+
 ## Accuracy (against exact, unquantized ranks)
 
 - **Fat**, our engine with ties uncorrected vs eca-rsi's current engine (scanpy Wilcoxon, no tie correction):
