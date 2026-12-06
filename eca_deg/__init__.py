@@ -14,7 +14,7 @@ import numpy as np
 
 from ._core import engine_name, make_table, run_engine
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __all__ = ["Result", "engine_name", "wilcoxon"]
 
 
