@@ -47,7 +47,8 @@ experiments.md. What is left is mostly outside the engine's two passes.
   caller's tasks are killed for memory, a block rule from a byte budget. Today `block_entries` restores 0.1.1's
   blocks. Hit on 12-06 in the head-to-head: Fat at 1 thread on Rome takes 0.18 GB against illico's 0.13 (r1.0) and
   0.21 against 0.18 (r2.0); 0.1.1's blocks (41 MB of copy buffer instead of 123) would win that cell back and cost
-  about 12 % of the call at 1 thread (the 12-05 block measurements). The owner's call: speed or the memory cell.
+  about 12 % of the call at 1 thread (the 12-05 block measurements). Owner 12-06: keep the speed (the blocks
+  stay); on the large datasets, where memory matters, eca-deg stays far below illico and scanpy.
 - **GPU from host memory.** Bound by the host packing (4 bytes a value over PCIe); packing on the GPU would send
   8 bytes a value. Nothing planned: the CPU engine is as fast with the same CPUs. Reopen for a caller with a GPU and
   very few CPUs.
