@@ -693,6 +693,31 @@ Not changed: `madvise` is called on kernels before 4.6 too (harmless there, meas
 on the 768-per-row builds (in the notes); the GPU scatter reads the CSR indices a second time without checking them
 again (a concurrent change by the caller is undefined, as for any numpy input).
 
+### As eca-rsi calls it (12-06)
+
+eca-rsi's `cellgraph.wilcoxon` passes one grouping of int32 codes, references as lists, `tie_correct=False`,
+`device="gpu"` on a pool GPU task (a host CSR), and reads the full table with object gene names. `compat-012.8Bvb/`
+in the run directory runs that pattern on Fat (both clusterings, globals and locals) and K562 (vs rest, vs the
+control), ties corrected and not, 12 cases, and hashes the result arrays, both tables' columns and their dtypes.
+
+| Run | Result |
+|---|---|
+| CPU, session node (Skylake-SP, avx2 build), 4 threads: 0.1.2 image and general cp312 wheels against the 0.1.1 image wheel | 12/12 the same bytes, dtypes the same (comparison, rank int32; gene category; the rest float64) |
+| L40S, job 54884221: host CSR with `device="gpu"` and a cupyx CSR, 0.1.1 and 0.1.2 image wheels, against CPU 0.1.1 | 48/48 the same bytes. Engine time, host CSR: unchanged (K562 0.43-0.45 s; that path's code did not change); cupyx CSR: K562 0.361-0.365 -> 0.324-0.332 s |
+
+The wrapper's own work (run_engine a no-op, `compat-012.8Bvb/overhead.py`, median of 15 or 7 calls):
+
+| Calls | 0.1.1 | 0.1.2, references as lists | 0.1.2, as tuples | 0.1.2, other |
+|---|---|---|---|---|
+| Fat r1.0, 56 comparisons (eca-rsi's kind) | 3.19 ms | 2.06 | 2.13 | |
+| Fat r2.0, 90 comparisons | 3.41 ms | 2.17 | 2.15 | |
+| K562, 2,057 against the control | 25.6 ms | 12.4 | 7.2 | an int: 5.8 |
+| K562, 2,058 against the rest | 10.0 ms (explicit) | 4.5 (explicit) | | `None`: 4.0 |
+
+eca-rsi gets the general gains (3.2-3.4 -> 2.1 ms) without a change. The reference cache only pays when many
+comparisons share one reference; eca-rsi's local comparisons have a reference each, so tuples gain nothing there,
+and lists are not made cache keys (no caller needs it; a tuple or an int is the caller's way).
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the
