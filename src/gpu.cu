@@ -188,9 +188,36 @@ __device__ void put(const Dev& d, i64 j, int ci, i64 u2, i64 na, i64 nr, u64 tie
 }
 
 template <class T>
-__device__ __forceinline__ T warp_sum(T v) {
-    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+__device__ __forceinline__ T warp_sum(T v) {  // the sum in every lane
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+}
+
+// One comparison's integer sums, held by one lane until the warp has 32: then put() runs on every lane at once (its
+// doubles, FP64 at 1/64 rate on many GPUs, once per lane instead of 32 times on lane 0 alone). The same operations
+// for each comparison, so the same bytes.
+struct Held {
+    i64 u2, na, nr, nz, nzr, ls, lsr;
+    u64 ties;
+    int ci = -1;
+};
+__device__ __forceinline__ void hold(Held& h, int lane, int t, int ci, i64 u2, i64 na, i64 nr, u64 ties, i64 nz,
+                                     i64 nzr, i64 ls, i64 lsr) {
+    if (lane == (t & 31)) {
+        h.ci = ci;
+        h.u2 = u2;
+        h.na = na;
+        h.nr = nr;
+        h.ties = ties;
+        h.nz = nz;
+        h.nzr = nzr;
+        h.ls = ls;
+        h.lsr = lsr;
+    }
+}
+__device__ __forceinline__ void flush(const Dev& d, i64 j, Held& h) {
+    if (h.ci >= 0) put(d, j, h.ci, h.u2, h.na, h.nr, h.ties, h.nz, h.nzr, h.ls, h.lsr);
+    h.ci = -1;
 }
 
 using BScan = cub::BlockScan<int, NT>;
@@ -523,7 +550,9 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
                 weights(h, w, L, d.tie, sh);
                 const u64 ties = sh.t3;
                 const i64 U_nz = d.uN[k] - h[0];
-                for (i64 r = d.gr_rest_ptr[k] + warp; r < d.gr_rest_ptr[k + 1]; r += NW) {
+                Held hd;
+                int t = 0;
+                for (i64 r = d.gr_rest_ptr[k] + warp; r < d.gr_rest_ptr[k + 1]; r += NW, ++t) {
                     const int ci = d.rest[r], q = d.target[ci];
                     i64 u2 = 0, nz = 0, lsq = 0, sc = 0;
                     for (i64 m = d.cl_ptr[q]; m < d.cl_ptr[q + 1]; ++m) {
@@ -539,12 +568,12 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
                     u2 = warp_sum(u2);
                     nz = warp_sum(nz);
                     lsq = warp_sum(lsq);
-                    if (lane == 0) {
-                        const i64 na = d.size[q], nr = d.uN[k] - na;
-                        u2 += (na - sc) * static_cast<i64>(w[0]) - na * na;
-                        put(d, j, ci, u2, na, nr, ties, nz, U_nz - nz, lsq, U_lsum - lsq);
-                    }
+                    const i64 na = d.size[q], nr = d.uN[k] - na;
+                    u2 += (na - sc) * static_cast<i64>(w[0]) - na * na;
+                    hold(hd, lane, t, ci, u2, na, nr, ties, nz, U_nz - nz, lsq, U_lsum - lsq);
+                    if ((t & 31) == 31) flush(d, j, hd);
                 }
+                flush(d, j, hd);
                 __syncthreads();
             }
             for (i64 jb = d.gr_job_ptr[k]; jb < d.gr_job_ptr[k + 1]; ++jb) {  // against a set of clusters
@@ -571,7 +600,9 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
                 weights(hr, wr, L, d.tie, sh);
                 const u64 tiesr = sh.t3;
                 const i64 nzr = nr - hr[0];
-                for (i64 m = d.job_cmp_ptr[jb] + warp; m < d.job_cmp_ptr[jb + 1]; m += NW) {
+                Held hd;
+                int t = 0;
+                for (i64 m = d.job_cmp_ptr[jb] + warp; m < d.job_cmp_ptr[jb + 1]; m += NW, ++t) {
                     const int ci = d.job_cmp[m], q = d.target[ci];
                     i64 u2 = 0, nz = 0, lsq = 0, sc = 0;
                     u64 dt = 0;
@@ -594,7 +625,7 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
                     lsq = warp_sum(lsq);
                     dt = warp_sum(dt);
                     __syncwarp();
-                    if (lane == 0) {
+                    {
                         const i64 na = d.size[q];
                         u64 ties = tiesr;
                         if (d.tie) {
@@ -603,7 +634,8 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
                             ties += dt + (f3(x1) - f3(x0));
                         }
                         u2 += (na - sc) * static_cast<i64>(wr[0]);
-                        put(d, j, ci, u2, na, nr, ties, nz, nzr, lsq, lsr_all);
+                        hold(hd, lane, t, ci, u2, na, nr, ties, nz, nzr, lsq, lsr_all);
+                        if ((t & 31) == 31) flush(d, j, hd);
                     }
                     __syncwarp();
                     if (d.tie) {
@@ -614,6 +646,7 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
                         __syncwarp();
                     }
                 }
+                flush(d, j, hd);
                 __syncthreads();
             }
         }
