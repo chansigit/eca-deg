@@ -24,8 +24,9 @@ experiments.md. What is left is mostly outside the engine's two passes.
    split points at the host side: the GPU result table experiment of 12-04 (not merged) measured device work 0.014 s
    against touching the caller's fresh pages 0.047, the download 0.054 and device frees 0.025 (job 54803839), and
    numpy's huge pages cut the touch to 0.013 s. Plan: the result arrays on 2 MB pages, first touched by the host
-   threads one page each while the kernels run (what the CPU engine does since 0.1.2); device buffers kept between
-   calls like the pinned buffers, so no frees on the timed path.
+   threads one page each while the kernels run (what the CPU engine does since 0.1.2): done 12-06 (H100: K562 8-9 %
+   faster, freeing the results 0.03 -> 0.002 s; experiments.md). Left: device buffers kept between calls like the
+   pinned buffers, so no frees on the timed path; decided from the stage split (job 54921470, L40S, queued).
 2. **Head-to-head with 0.1.2.** Rome done 12-06 (experiments.md, "Rome again with 0.1.2": 1.4-2.0x faster than
    3800981 in every cell; memory lost one cell to illico, below); the Sapphire Rapids node (eca-deg and illico) is
    queued. The table in experiments.md is from 12-04 (eca-deg 3800981). Again: illico and
