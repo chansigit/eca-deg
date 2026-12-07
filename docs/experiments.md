@@ -827,6 +827,37 @@ rest, Milan dev node (EPYC 7543P), 4 threads, table only, median of 5, two build
 0.498-0.510 s, top 50 0.089-0.090 -> 0.085-0.086 s. Under 5 % where it gains and a loss on the default full table:
 dropped, TB stays 8. At 4 threads the full table (0.36 s) is a quarter of the engine's call (1.54-1.59 s).
 
+## Wheels for glibc 2.17 (CentOS 7, manylinux2014; 12-06)
+
+A user on CentOS 7 nodes (glibc 2.17) could not install the wheels. The code itself needs no glibc symbol newer
+than 2.17 (`_core` 2.14, `_gpu.so` 2.17); what fails is libstdc++: the manylinux_2_28 build needs GLIBCXX_3.4.21
+from the system's libstdc++, CentOS 7 has 3.4.19, and the tag says glibc 2.28. The manylinux2014 image's own
+compiler (devtoolset-10, GCC 10.2) does not know `-march=x86-64-v3`, `x86-64-v4` or `znver4`: building with it
+would drop three of the five CPU builds.
+
+Built instead in quay.io/pypa/manylinux2014_x86_64 with conda-forge's GCC 14.4 (`gxx_linux-64=14`,
+`sysroot_linux-64=2.17`; the compiler and its libgomp need only glibc 2.17), `LDFLAGS="-static-libstdc++
+-static-libgcc"`, auditwheel `--plat manylinux2014_x86_64` (libgomp bundled as before). Main 98578bb, cp312:
+
+- tag manylinux2014 / manylinux_2_17; no libstdc++ or libgcc_s dependency left; ISA check clean.
+- On glibc 2.17 (the image itself) with numpy 2.2.6, scipy 1.16.3, pandas 2.3.2: 28 passed, 12 skipped (scanpy,
+  GPU).
+- Against 0.1.3's manylinux_2_28 wheel (same code but the two lines of 98578bb): the same bytes (K562 vs rest and
+  a Fat round, every output array and the top-50 tables), and the same speed. Milan dev node (EPYC 7543P), 4
+  threads, 5 calls after one warm-up, 3 rounds alternated:
+
+| | 0.1.3 manylinux_2_28 | manylinux2014, GCC 14.4 |
+|---|---|---|
+| K562 every group vs rest, median | 1.559-1.576 s | 1.544-1.570 s |
+| Fat round, median | 0.471-0.476 s | 0.469-0.472 s |
+
+  (A first try on the shared session node, Skylake, was useless for time: 1.3-6.1 s from round to round; the
+  hashes agreed there too.)
+- The GPU engine builds the same way (nvcc 12.8 with `-ccbin` the conda g++, static libstdc++): glibc 2.17
+  symbols at most, no libstdc++ dependency; not run on a GPU yet.
+
+Scripts and outputs: `runs/deg-dev-20261203/ml2014.u64t/` (ab.py, ab.MLN.txt). Not in the release script yet.
+
 ## Pitfalls met
 
 - setuptools did not relink after an engine change because the variant objects were not dependencies of the
