@@ -154,6 +154,8 @@ struct Dev {
     int* scratch;  // per block when shared memory is too small
     i64 scr_ints;
     bool use_shared;
+    bool jobs;     // comparisons against sets of clusters: their histogram and weights (hr, wr)
+    bool tie_ha;   // and with tie correction: a histogram per warp (ha)
 };
 
 __device__ __forceinline__ u64 f3(u64 t) { return t * t * t - t; }
@@ -365,13 +367,15 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
     __shared__ Shared sh;
     const int Lm = d.Lmax, G = d.G;
     int* base = d.use_shared ? reinterpret_cast<int*>(dyn) : d.scratch + static_cast<i64>(blockIdx.x) * d.scr_ints;
+    // only what this call's comparisons use: more blocks per SM in shared memory
     int* h = base;
     int* w = h + Lm;
     int* hr = w + Lm;
-    int* wr = hr + Lm;
-    int* ha = wr + Lm;  // NW histograms, kept zero between uses
-    int* go = ha + NW * Lm;
-    for (int i = threadIdx.x; i < NW * Lm; i += NT) ha[i] = 0;
+    int* wr = d.jobs ? hr + Lm : hr;
+    int* ha = d.jobs ? wr + Lm : wr;  // NW histograms, kept zero between uses
+    int* go = d.tie_ha ? ha + NW * Lm : ha;
+    if (d.tie_ha)
+        for (int i = threadIdx.x; i < NW * Lm; i += NT) ha[i] = 0;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int* haw = ha + warp * Lm;
     __syncthreads();
@@ -863,7 +867,9 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     d.nz2 = dnz2.p;
     d.m1 = dm1.p;
     d.m2 = dm2.p;
-    d.scr_ints = static_cast<i64>(4 + NW) * d.Lmax + G + 1;
+    d.jobs = n_jobs > 0;
+    d.tie_ha = d.jobs && d.tie;
+    d.scr_ints = static_cast<i64>(2 + (d.jobs ? 2 : 0) + (d.tie_ha ? NW : 0)) * d.Lmax + G + 1;
     const size_t smem = static_cast<size_t>(d.scr_ints) * sizeof(int);
     int blocks = sms * 4;
     d.use_shared = smem + sizeof(Shared) <= static_cast<size_t>(smem_optin);
@@ -894,14 +900,26 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     download(O.mean1, dm1.p, no, hb, fr, nthr);
     download(O.mean2, dm2.p, no, hb, fr, nthr);
     mark();
+    if (T.profile) {  // the device frees, timed (otherwise the buffers go at the return)
+        for (auto* x : {&dlev}) x->release();
+        for (auto* x : {&dgentry, &dtotal, &dgstart, &dperm, &dptr, &dgsz, &dsize, &duN, &dcl_ptr, &dgr_ptr, &dgr_rest,
+                        &dgr_job, &djob_ref_ptr, &djob_cmp_ptr})
+            x->release();
+        for (auto* x : {&dcnt, &dflag, &dcl_run, &dtarget, &drest, &djob_ref, &djob_cmp, &dscratch, &dnext, &dnz1, &dnz2})
+            x->release();
+        dz.release();
+        dm1.release();
+        dm2.release();
+        mark();
+    }
     if (T.profile)
         std::fprintf(stderr,
                      "eca_deg gpu: %d threads, %lld rows, %lld genes, %lld values, L %d, %s scratch, %d blocks: "
                      "total %.3fs, prep %.3fs, alloc %.3fs, pack+upload+count %.3fs (pack %.3fs), layout %.3fs, "
-                     "setup %.3fs, genes %.3fs, download %.3fs\n",
+                     "setup %.3fs, genes %.3fs, download %.3fs, free %.3fs\n",
                      nthr, static_cast<long long>(N), static_cast<long long>(ng), static_cast<long long>(nnz),
                      d.Lmax, d.use_shared ? "shared" : "global", blocks, tp[np - 1] - t0, tp[0] - t0, tp[1] - tp[0],
-                     tp[2] - tp[1], pack_s, tp[3] - tp[2], tp[4] - tp[3], tp[5] - tp[4], tp[6] - tp[5]);
+                     tp[2] - tp[1], pack_s, tp[3] - tp[2], tp[4] - tp[3], tp[5] - tp[4], tp[6] - tp[5], tp[7] - tp[6]);
     return 0;
 }
 
