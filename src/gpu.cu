@@ -107,13 +107,13 @@ struct Events {  // two events, destroyed with the call
 // Device to host through the two pinned buffers, piece by piece; nthr threads copy each piece into the caller's array
 // (whose pages are touched for the first time there, in parallel) while the next piece comes down.
 template <class T>
-void download(T* dst, const T* src, i64 n, HBuf* hb, Events& ev, int nthr) {
+void download(T* dst, const T* src, i64 n, HBuf* hb, Events& ev, int nthr, cudaStream_t st) {
     const i64 per = static_cast<i64>(hb[0].cap / sizeof(T)), pieces = (n + per - 1) / per;
     auto issue = [&](i64 k) {
         const i64 a = k * per;
-        ck(cudaMemcpyAsync(hb[k & 1].p, src + a, std::min(per, n - a) * sizeof(T), cudaMemcpyDeviceToHost, 0),
+        ck(cudaMemcpyAsync(hb[k & 1].p, src + a, std::min(per, n - a) * sizeof(T), cudaMemcpyDeviceToHost, st),
            "copy the results");
-        ck(cudaEventRecord(ev.e[k & 1], 0), "event");
+        ck(cudaEventRecord(ev.e[k & 1], st), "event");
     };
     for (i64 k = 0; k < std::min<i64>(pieces, 2); ++k) issue(k);
     for (i64 k = 0; k < pieces; ++k) {
@@ -483,7 +483,7 @@ __global__ void __launch_bounds__(NT) scatter_kernel(const u32* packed, const i6
     }
 }
 
-__global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
+__global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next, int j0, int j1) {
     extern __shared__ int4 dyn[];
     __shared__ Shared sh;
     const int Lm = d.Lmax, G = d.G;
@@ -501,10 +501,10 @@ __global__ void __launch_bounds__(NT) genes_kernel(Dev d, int* next) {
     int* haw = ha + warp * Lm;
     __syncthreads();
     for (;;) {
-        if (threadIdx.x == 0) sh.j = atomicAdd(next, 1);
+        if (threadIdx.x == 0) sh.j = j0 + atomicAdd(next, 1);
         __syncthreads();
         const int j = sh.j;
-        if (j >= d.n_genes) break;
+        if (j >= j1) break;
         const i64 b = d.gstart[j], e = d.gstart[j + 1];
         if (b == e) {  // nothing stored: every output stays zero (the CPU puts z 0, counts 0, means 0)
             __syncthreads();
@@ -1025,7 +1025,10 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     ck(cudaMemset(dnz2.p, 0, no * sizeof(int)), "memset");
     ck(cudaMemset(dm1.p, 0, no * sizeof(float)), "memset");
     ck(cudaMemset(dm2.p, 0, no * sizeof(float)), "memset");
-    upload(dnext, std::vector<int>(1, 0).data(), 1, "upload");
+    // the genes in slices: a slice's results (gene-major, so one range) go down while the next slices are computed
+    const char* sl_env = std::getenv("ECA_DEG_GPU_SLICES");  // EXPERIMENT
+    const int S = sl_env ? std::max(1, std::atoi(sl_env)) : 1;
+    upload(dnext, std::vector<int>(S, 0).data(), S, "upload");
     Dev d{};
     d.G = G;
     d.K = K;
@@ -1076,19 +1079,42 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     }
     blocks = static_cast<int>(std::min<i64>(blocks, std::max<i64>(ng, 1)));
     mark();
-    if (ng > 0 && C > 0) genes_kernel<<<blocks, NT, d.use_shared ? smem : 0>>>(d, dnext.p);
-    ck(cudaGetLastError(), "genes");
+    std::vector<int> jcut(S + 1);
+    for (int s = 0; s <= S; ++s) jcut[s] = static_cast<int>(ng * s / S);
+    struct Stream {
+        cudaStream_t s = nullptr;
+        std::vector<cudaEvent_t> ev;
+        ~Stream() {
+            for (auto e : ev) cudaEventDestroy(e);
+            if (s) cudaStreamDestroy(s);
+        }
+    } cs;
+    ck(cudaStreamCreateWithFlags(&cs.s, cudaStreamNonBlocking), "stream");
+    for (int s = 0; s < S; ++s) {
+        cudaEvent_t e;
+        ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+        cs.ev.push_back(e);
+        if (ng > 0 && C > 0 && jcut[s + 1] > jcut[s])
+            genes_kernel<<<std::min(blocks, jcut[s + 1] - jcut[s]), NT, d.use_shared ? smem : 0>>>(d, dnext.p + s,
+                                                                                                    jcut[s], jcut[s + 1]);
+        ck(cudaGetLastError(), "genes");
+        ck(cudaEventRecord(e, 0), "event");
+    }
     touch(O.z, no * static_cast<i64>(sizeof(double)), nthr);
     touch(O.nz1, no * static_cast<i64>(sizeof(int)), nthr);
     touch(O.nz2, no * static_cast<i64>(sizeof(int)), nthr);
     touch(O.mean1, no * static_cast<i64>(sizeof(float)), nthr);
     touch(O.mean2, no * static_cast<i64>(sizeof(float)), nthr);
     mark();
-    download(O.z, dz.p, no, hb, fr, nthr);
-    download(O.nz1, dnz1.p, no, hb, fr, nthr);
-    download(O.nz2, dnz2.p, no, hb, fr, nthr);
-    download(O.mean1, dm1.p, no, hb, fr, nthr);
-    download(O.mean2, dm2.p, no, hb, fr, nthr);
+    for (int s = 0; s < S; ++s) {
+        ck(cudaStreamWaitEvent(cs.s, cs.ev[s], 0), "wait");
+        const i64 a = static_cast<i64>(jcut[s]) * C, n = static_cast<i64>(jcut[s + 1] - jcut[s]) * C;
+        download(O.z + a, dz.p + a, n, hb, fr, nthr, cs.s);
+        download(O.nz1 + a, dnz1.p + a, n, hb, fr, nthr, cs.s);
+        download(O.nz2 + a, dnz2.p + a, n, hb, fr, nthr, cs.s);
+        download(O.mean1 + a, dm1.p + a, n, hb, fr, nthr, cs.s);
+        download(O.mean2 + a, dm2.p + a, n, hb, fr, nthr, cs.s);
+    }
     mark();
     if (T.profile) {  // the device frees, timed (otherwise the buffers go at the return)
         for (auto* x : {&dlev}) x->release();
