@@ -847,6 +847,34 @@ The K562 medians vs rest swing on this shared node in both (one slow round each)
 case, which hold still, show B about 0.007 s (8-9 %) faster. Freeing a result on 2 MB pages costs almost nothing:
 0.03 s less after every call, outside wilcoxon()'s own time. Fat's results are small; no change. Merged.
 
+## GPU stage split on the L40S (12-07)
+
+Job 54921470 (sh04-11n09, L40S, Xeon 6426Y, THP madvise): the 0.1.2 image wheel (gpu.cu as in 0.1.3, so before
+the 2 MB result pages), matrix in device memory, 16 threads, `ECA_DEG_PROFILE=1`, 2 rounds with numpy's own huge
+pages off and on (`NUMPY_MADVISE_HUGEPAGE`). Steady calls (round 1; round 2's first case had a slow PCIe spell,
+download 0.09-0.12 s, in both settings):
+
+| stage (s) | K562 vs rest | K562 vs the control | Fat round |
+|---|---|---|---|
+| wilcoxon() wall, median | 0.155-0.158 | 0.145-0.146 | 0.093-0.094 |
+| engine total | 0.141 | 0.130 | 0.077 |
+| prep / alloc | 0.002 / 0.001 (first call 0.031-0.034) | 0.002 / 0.001 | 0.000 / 0.000 |
+| pack + upload + count | 0.014 | 0.014 | 0.004 |
+| layout | 0.044 | 0.044 | 0.011 |
+| genes | 0.055 | 0.043 | 0.052 |
+| download | 0.024 | 0.024-0.025 | 0.008-0.009 |
+| outside the engine's total (Python, device frees) | 0.014-0.017 | 0.015 | 0.016 |
+| freeing the results afterwards, numpy huge pages off / on | 0.016-0.018 / 0.001-0.002 | 0.016-0.017 / 0.001 | 0.005-0.006 / - |
+
+- numpy's huge pages do not change wilcoxon()'s time; they make freeing the results cheap. The engine's own 2 MB
+  pages (kept 12-06 on the H100) give that without the environment variable.
+- The kernels (layout and genes) are 64-70 % of the K562 call and 0.063 of Fat's 0.077: the next GPU target.
+- Device buffer reuse can win at most the part outside the engine's total, 0.014-0.017 s (10-17 %), and that part
+  also holds Python's work; steady-state allocation is already 0.001 s. Next: time the frees inside that gap
+  before deciding.
+
+Script: `runs/deg-dev-20261203/gpuhost.Chwd/` (gprof.py, job.sh).
+
 ## Wheels for glibc 2.17 (CentOS 7, manylinux2014; 12-06)
 
 A user on CentOS 7 nodes (glibc 2.17) could not install the wheels. The code itself needs no glibc symbol newer
