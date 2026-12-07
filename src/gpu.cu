@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <mutex>
@@ -48,6 +49,8 @@ inline void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+double alloc_s = 0;  // seconds in cudaMalloc this call (ECA_DEG_PROFILE)
+
 template <class T>
 struct DBuf {  // device array
     T* p = nullptr;
@@ -57,7 +60,9 @@ struct DBuf {  // device array
     ~DBuf() { release(); }
     void alloc(i64 n, const char* what) {
         release();
+        const double t = omp_get_wtime();
         ck(cudaMalloc(&p, (n > 0 ? n : 1) * sizeof(T)), what);
+        alloc_s += omp_get_wtime() - t;
     }
     void release() {
         if (p) cudaFree(p);
@@ -331,6 +336,95 @@ void launch_csr(bool scatter, const void* data, const void* idx, const i64* ptr,
                                                  gsz, G, ng, lpu, cnt, gstart, lev, flag);
     else
         count_csr_kernel<I><<<blocks, NT>>>(static_cast<const I*>(idx), ptr, perm, N, gsz, G, ng, cnt, flag);
+}
+
+// The same by chunks of a group's rows (a block per chunk), the cursors in shared memory: two 16-bit counters per word
+// (a chunk has fewer than 65,536 rows), no global atomics. Count: the chunk's count per gene to ccnt[c * ng + gene].
+// Scatter: each value to gstart[gene] + start[c * ng + gene] + its rank in the chunk.
+constexpr int NTC = 512, NWC = NTC / 32;
+template <class I>
+__global__ void __launch_bounds__(NTC) count_chunk_kernel(const I* idx, const i64* ptr, const i64* perm,
+                                                          const i64* crow, int ng, int* ccnt, int* flag) {
+    extern __shared__ unsigned int cw[];
+    const int nwd = (ng + 1) >> 1, c = blockIdx.x;
+    for (int i = threadIdx.x; i < nwd; i += NTC) cw[i] = 0;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    int bad = 0;
+    for (i64 p = crow[c] + threadIdx.x / 32; p < crow[c + 1]; p += NWC) {
+        const i64 a = ptr[perm[p]], n = ptr[perm[p] + 1] - a;
+        for (i64 q = lane; q < n; q += 32) {
+            const i64 j = static_cast<i64>(idx[a + q]);
+            const bool ok = j >= 0 && j < ng && (q == 0 || j > static_cast<i64>(idx[a + q - 1]));
+            bad |= !ok;
+            if (ok) atomicAdd(cw + (j >> 1), 1u << ((j & 1) * 16));
+        }
+    }
+    if (__any_sync(0xffffffffu, bad) && lane == 0) atomicOr(flag, 1);
+    __syncthreads();
+    int* out = ccnt + static_cast<i64>(c) * ng;
+    for (int j = threadIdx.x; j < ng; j += NTC) out[j] = static_cast<int>((cw[j >> 1] >> ((j & 1) * 16)) & 0xFFFFu);
+}
+template <class V, class I>
+__global__ void __launch_bounds__(NTC) scatter_chunk_kernel(const V* data, const I* idx, const i64* ptr, const i64* perm,
+                                                            const i64* crow, int ng, double lpu, const int* start,
+                                                            const i64* gstart, u16* lev, int* flag) {
+    extern __shared__ unsigned int cw[];
+    const int nwd = (ng + 1) >> 1, c = blockIdx.x;
+    for (int i = threadIdx.x; i < nwd; i += NTC) cw[i] = 0;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int* st = start + static_cast<i64>(c) * ng;
+    constexpr double LIM = MAX_LEVEL + 2.0;
+    int bad = 0, m = 0;
+    for (i64 p = crow[c] + threadIdx.x / 32; p < crow[c + 1]; p += NWC) {
+        const i64 a = ptr[perm[p]], n = ptr[perm[p] + 1] - a;
+        for (i64 q = lane; q < n; q += 32) {
+            const double xd = static_cast<double>(data[a + q]);
+            double v = xd * lpu + 0.5;  // the host packing's branch-free level (pack_sparse)
+            v = v < LIM ? v : LIM;
+            const double lo = xd != 0.0 ? 1.0 : 0.0;
+            v = v > lo ? v : lo;
+            const int l = static_cast<int>(v);
+            m = l > m ? l : m;
+            bad |= xd < 0.0;
+            const int j = static_cast<int>(idx[a + q]);  // checked by the count
+            const int sh = (j & 1) * 16;
+            const unsigned int r = (atomicAdd(cw + (j >> 1), 1u << sh) >> sh) & 0xFFFFu;
+            lev[gstart[j] + st[j] + static_cast<i64>(r)] = static_cast<u16>(l);
+        }
+    }
+    bad |= m > MAX_LEVEL;
+    for (int s = 16; s; s >>= 1) m = max(m, __shfl_down_sync(0xffffffffu, m, s));
+    bad = __any_sync(0xffffffffu, bad);
+    if (lane == 0) {
+        if (bad) atomicOr(flag, 1);
+        atomicMax(flag + 1, m);
+    }
+}
+template <class V, class I>
+void launch_chunk(bool scatter, const void* data, const void* idx, const i64* ptr, const i64* perm, const i64* crow,
+                  int nch, int ng, double lpu, int* ccnt, const i64* gstart, u16* lev, int* flag, size_t smem) {
+    if (scatter)
+        scatter_chunk_kernel<V, I><<<nch, NTC, smem>>>(static_cast<const V*>(data), static_cast<const I*>(idx), ptr, perm,
+                                                       crow, ng, lpu, ccnt, gstart, lev, flag);
+    else
+        count_chunk_kernel<I><<<nch, NTC, smem>>>(static_cast<const I*>(idx), ptr, perm, crow, ng, ccnt, flag);
+}
+template <class V, class I>
+void chunk_smem(size_t smem) {  // once per kernel and size
+    ck(cudaFuncSetAttribute(count_chunk_kernel<I>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)),
+       "shared memory");
+    ck(cudaFuncSetAttribute(scatter_chunk_kernel<V, I>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)),
+       "shared memory");
+}
+// Each group's end in each gene's segment, from the chunk starts: the start of the next group's first chunk.
+__global__ void gend_kernel(const int* start, const i64* total, const i64* cfirst, int G, int nch, int ng, int* gend) {
+    const i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<i64>(G) * ng) return;
+    const int g = static_cast<int>(i / ng), j = static_cast<int>(i % ng);
+    const i64 c = cfirst[g + 1];
+    gend[i] = c < nch ? start[c * ng + j] : static_cast<int>(total[j]);
 }
 
 // Per gene: each group's start in the gene's segment (in place of its count) and the gene's total.
@@ -616,6 +710,7 @@ int name_error(const Matrix& M, const std::vector<i64>& perm, i64 ng, double lpu
 
 int run(const Matrix& M, const Tests& T, const Out& O) {
     const double t0 = now();
+    alloc_s = 0;
     const i64 R = M.n_rows, ng = M.n_cols;
     const int G = T.n_groups, K = T.n_groupings, C = T.n_comp, NC = T.n_clusters;
     if (ng > 65536 || G > 65536) throw std::invalid_argument("the GPU engine takes at most 65,536 genes and 65,536 groups");
@@ -717,6 +812,25 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         err = fl[0];
         maxl = fl[1];
     };
+    // a matrix on the device by chunks of rows when two 16-bit cursors per gene fit in a block's shared memory
+    const size_t csmem = static_cast<size_t>((ng + 1) / 2) * sizeof(unsigned int);
+    const char* chunk_env = std::getenv("ECA_DEG_GPU_CHUNK");  // 0: the global cursors (tests, benchmarks)
+    const bool chunked = M.on_device && csmem <= static_cast<size_t>(smem_optin) && !(chunk_env && chunk_env[0] == '0');
+    int nch = 0;
+    std::vector<i64> crow, cfirst;
+    DBuf<i64> dcrow, dcfirst;
+    DBuf<int> dccnt;
+    auto chunk = [&](bool scatter) {
+        auto go = M.f64 ? (M.idx64 ? launch_chunk<double, int64_t> : launch_chunk<double, int32_t>)
+                        : (M.idx64 ? launch_chunk<float, int64_t> : launch_chunk<float, int32_t>);
+        if (nch > 0) go(scatter, M.data, M.indices, dptr.p, dperm.p, dcrow.p, nch, static_cast<int>(ng), lpu, dccnt.p,
+                        dgstart.p, dlev.p, dflag.p, csmem);
+        ck(cudaGetLastError(), scatter ? "scatter" : "count");
+        int fl[2];
+        ck(cudaMemcpy(fl, dflag.p, sizeof fl, cudaMemcpyDeviceToHost), "flags");
+        err = fl[0];
+        maxl = fl[1];
+    };
     if (M.on_device) {  // the caller's CSR on this device: counted here, scattered after the scan
         if (M.dense) throw std::invalid_argument("a matrix on the GPU must be CSR");
         ck(cudaDeviceSynchronize(), "synchronize");  // the caller's work on its arrays
@@ -724,7 +838,34 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         upload(dptr, M.indptr, R + 1, "upload");
         upload(dgsz, gsize.data(), G + 1, "upload");
         upload(dflag, std::vector<int>(2, 0).data(), 2, "upload");
-        csr(false);
+        if (chunked) {
+            // rows per chunk: about 8 chunks per SM over the included rows, between 64 and 4,096
+            const i64 CR = std::max<i64>(64, std::min<i64>(4096, N / (8 * static_cast<i64>(std::max(sms, 1)))));
+            cfirst.assign(G + 1, 0);
+            crow.push_back(0);
+            for (int g = 0; g < G; ++g) {
+                cfirst[g] = static_cast<i64>(crow.size()) - 1;
+                for (i64 p = gsize[g]; p < gsize[g + 1];) {
+                    p = std::min(p + CR, gsize[g + 1]);
+                    crow.push_back(p);
+                }
+            }
+            nch = static_cast<int>(crow.size()) - 1;
+            cfirst[G] = nch;
+            upload(dcrow, crow.data(), nch + 1, "upload");
+            upload(dcfirst, cfirst.data(), G + 1, "upload");
+            dccnt.alloc(static_cast<i64>(nch) * ng, "device memory for the counts per chunk and gene");
+            static size_t set_for = 0;  // the shared memory attribute, per size (calls are serialized)
+            if (set_for != csmem) {
+                auto f = M.f64 ? (M.idx64 ? chunk_smem<double, int64_t> : chunk_smem<double, int32_t>)
+                               : (M.idx64 ? chunk_smem<float, int64_t> : chunk_smem<float, int32_t>);
+                f(csmem);
+                set_for = csmem;
+            }
+            chunk(false);
+        } else {
+            csr(false);
+        }
     }
     for (i64 p0 = 0, c = 0; !M.on_device && p0 < N; ++c) {
         const i64 p1 = std::upper_bound(roff.begin() + p0 + 1, roff.end(), roff[p0] + CH) - roff.begin() - 1;
@@ -782,7 +923,8 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     mark();
     dtotal.alloc(ng + 1, "gene totals");
     ck(cudaMemset(dtotal.p, 0, (ng + 1) * sizeof(i64)), "memset");
-    if (ng > 0) colscan_kernel<<<static_cast<int>((ng + 255) / 256), 256>>>(dcnt.p, G, static_cast<int>(ng), dtotal.p);
+    if (ng > 0) colscan_kernel<<<static_cast<int>((ng + 255) / 256), 256>>>(chunked ? dccnt.p : dcnt.p, chunked ? nch : G,
+                                                                            static_cast<int>(ng), dtotal.p);
     ck(cudaGetLastError(), "scan");
     dgstart.alloc(ng + 1, "gene starts");
     size_t tb = 0;
@@ -793,7 +935,15 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         ck(cub::DeviceScan::ExclusiveSum(tmp.p, tb, dtotal.p, dgstart.p, ng + 1), "scan");
     }
     dlev.alloc(nnz, "device memory for the levels");
-    if (M.on_device) {
+    if (chunked) {
+        chunk(true);
+        if (err) return named();
+        if (static_cast<i64>(G) * ng > 0)
+            gend_kernel<<<static_cast<int>((static_cast<i64>(G) * ng + 255) / 256), 256>>>(
+                dccnt.p, dtotal.p, dcfirst.p, G, nch, static_cast<int>(ng), dcnt.p);
+        ck(cudaGetLastError(), "group ends");
+        dccnt.release();
+    } else if (M.on_device) {
         csr(true);
         if (err) return named();
     } else if (nnz > 0) {
@@ -903,9 +1053,9 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     if (T.profile) {  // the device frees, timed (otherwise the buffers go at the return)
         for (auto* x : {&dlev}) x->release();
         for (auto* x : {&dgentry, &dtotal, &dgstart, &dperm, &dptr, &dgsz, &dsize, &duN, &dcl_ptr, &dgr_ptr, &dgr_rest,
-                        &dgr_job, &djob_ref_ptr, &djob_cmp_ptr})
+                        &dgr_job, &djob_ref_ptr, &djob_cmp_ptr, &dcrow, &dcfirst})
             x->release();
-        for (auto* x : {&dcnt, &dflag, &dcl_run, &dtarget, &drest, &djob_ref, &djob_cmp, &dscratch, &dnext, &dnz1, &dnz2})
+        for (auto* x : {&dccnt, &dcnt, &dflag, &dcl_run, &dtarget, &drest, &djob_ref, &djob_cmp, &dscratch, &dnext, &dnz1, &dnz2})
             x->release();
         dz.release();
         dm1.release();
@@ -916,10 +1066,10 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
         std::fprintf(stderr,
                      "eca_deg gpu: %d threads, %lld rows, %lld genes, %lld values, L %d, %s scratch, %d blocks: "
                      "total %.3fs, prep %.3fs, alloc %.3fs, pack+upload+count %.3fs (pack %.3fs), layout %.3fs, "
-                     "setup %.3fs, genes %.3fs, download %.3fs, free %.3fs\n",
+                     "setup %.3fs, genes %.3fs, download %.3fs, free %.3fs; cudaMalloc %.3fs in all\n",
                      nthr, static_cast<long long>(N), static_cast<long long>(ng), static_cast<long long>(nnz),
                      d.Lmax, d.use_shared ? "shared" : "global", blocks, tp[np - 1] - t0, tp[0] - t0, tp[1] - tp[0],
-                     tp[2] - tp[1], pack_s, tp[3] - tp[2], tp[4] - tp[3], tp[5] - tp[4], tp[6] - tp[5], tp[7] - tp[6]);
+                     tp[2] - tp[1], pack_s, tp[3] - tp[2], tp[4] - tp[3], tp[5] - tp[4], tp[6] - tp[5], tp[7] - tp[6], alloc_s);
     return 0;
 }
 
