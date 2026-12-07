@@ -5,7 +5,9 @@
 #          newer), version as in pyproject.toml: what `pip install` takes from a release.
 # manylinux2014  the same for glibc 2.17 (CentOS 7), built in quay.io/pypa/manylinux2014_x86_64 with conda-forge's
 #          GCC 14 (the image's GCC 10 knows neither x86-64-v3/v4 nor znver4) and libstdc++ linked in statically (the
-#          system's is too old): same bytes and speed as general (docs/experiments.md). pip prefers general where
+#          system's is too old) and its symbols kept inside (--exclude-libs,ALL: its STB_GNU_UNIQUE symbols would
+#          otherwise mix with the system libstdc++ another module loads later, free(): invalid pointer at scipy's
+#          import; found by the eca-umap session): same bytes and speed as general (docs/experiments.md). pip prefers general where
 #          glibc allows. Needs micromamba (MICROMAMBA=<path>) for the compiler.
 # image    one CPython 3.12 wheel for ECA-RSI's compute image, built in python:3.12-trixie as eca-harmony's is; the
 #          version gets the commit (0.1.0+g1234567) so the wheel names its source.
@@ -29,7 +31,7 @@ if [ "$KIND" = manylinux2014 ]; then
   MAMBA_ROOT_PREFIX=$T/mamba "${MICROMAMBA:-micromamba}" create -y -q -p "$T/gcc" -c conda-forge --override-channels \
     "gxx_linux-64=14" "sysroot_linux-64=2.17" > "$T/gcc.log"
   CXX=$T/gcc/bin/x86_64-conda-linux-gnu-g++
-  GPUENV="export NVCC_APPEND_FLAGS='-ccbin $CXX -Xcompiler -static-libstdc++,-static-libgcc -L$T/gcc/lib';"
+  GPUENV="export NVCC_APPEND_FLAGS='-ccbin $CXX -Xcompiler -static-libstdc++,-static-libgcc -Xlinker --exclude-libs,ALL -L$T/gcc/lib';"
 fi
 if [ -n "${CUDA_HOME:-}" ]; then
   [ -f "$MIMG" ] || apptainer pull "$MIMG" docker://quay.io/pypa/manylinux_2_28_x86_64
@@ -49,7 +51,7 @@ case $KIND in
       for w in dist/*.whl; do auditwheel repair -w "$OUT" "$w"; done' ;;
   manylinux2014)
     IMG=$MIMG
-    SCRIPT="export CC=$T/gcc/bin/x86_64-conda-linux-gnu-gcc CXX=$CXX LDFLAGS='-static-libstdc++ -static-libgcc'
+    SCRIPT="export CC=$T/gcc/bin/x86_64-conda-linux-gnu-gcc CXX=$CXX LDFLAGS='-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL'
       export LDSHARED=\"\$CXX -pthread -shared\"; \$CXX --version | head -1
       for py in cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do
         /opt/python/\$py/bin/python -m pip wheel -q --no-deps -w dist ./src
