@@ -61,11 +61,11 @@ struct DBuf {  // device array
     void alloc(i64 n, const char* what) {
         release();
         const double t = omp_get_wtime();
-        ck(cudaMalloc(&p, (n > 0 ? n : 1) * sizeof(T)), what);
+        ck(cudaMallocAsync(reinterpret_cast<void**>(&p), (n > 0 ? n : 1) * sizeof(T), 0), what);
         alloc_s += omp_get_wtime() - t;
     }
     void release() {
-        if (p) cudaFree(p);
+        if (p) cudaFreeAsync(p, 0);
         p = nullptr;
     }
 };
@@ -812,6 +812,13 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     // both while one waits. On every way out the stream is drained before the lock goes: no copy from a pinned buffer
     // may still run when the next call fills it.
     std::lock_guard<std::mutex> lock(one_call);
+    {  // EXPERIMENT: the device's default pool keeps up to ECA_DEG_GPU_KEEP bytes between calls (default: all)
+        cudaMemPool_t pool;
+        ck(cudaDeviceGetDefaultMemPool(&pool, dev), "memory pool");
+        const char* k = std::getenv("ECA_DEG_GPU_KEEP");
+        unsigned long long keep = k ? std::strtoull(k, nullptr, 10) : ~0ull;
+        ck(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep), "memory pool");
+    }
     struct Drain {
         ~Drain() { cudaStreamSynchronize(0); }
     } drain;
