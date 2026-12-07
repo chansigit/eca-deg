@@ -26,3 +26,10 @@ eca_deg = ["_gpu.so"]  # the GPU engine, when build_gpu.sh made it
 
 [tool.setuptools.exclude-package-data]
 "*" = ["*.cpp", "*.pyx"]
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["bench"]  # measurement scripts, kept as they ran
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

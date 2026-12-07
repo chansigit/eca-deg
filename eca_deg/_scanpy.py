@@ -91,7 +91,7 @@ def rank_genes_groups(
     r = wilcoxon(X, codes, [(at[g], ref) for g in tested], tie_correct=tie_correct, levels_per_unit=levels_per_unit,
                  n_threads=n_threads, device=device)
 
-    G, C = len(var_names), len(tested)
+    G = len(var_names)
     k = G if n_genes is None else max(0, min(int(n_genes), G))
     # every array (k, C): a row per rank, a column per tested group, as scanpy's records
     if rankby_abs:  # by |z|, ties by gene index; the values from the attributes (one full table)

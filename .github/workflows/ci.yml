@@ -1,0 +1,27 @@
+# Every push and pull request: ruff, then the CPU build and the tests without a GPU (test_gpu.py skips itself),
+# and the ISA check (only the per-CPU cores may use instructions beyond baseline x86-64).
+name: CI
+on: [push, pull_request]
+jobs:
+  ruff:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run ruff==0.16.0 check .
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install setuptools wheel "Cython>=3.0" numpy scipy pandas pytest
+      - if: matrix.python == '3.12'  # the scanpy front end's tests
+        run: pip install scanpy anndata
+      - run: python setup.py build_ext --inplace
+      - run: python bench/isa_check.py eca_deg/_core*.so
+      - run: PYTHONPATH=. python -m pytest -q -p no:cacheprovider tests

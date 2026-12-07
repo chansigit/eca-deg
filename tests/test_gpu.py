@@ -6,10 +6,10 @@ import re
 import numpy as np
 import pytest
 import scipy.sparse as sp
-
-import eca_deg
 from test_groupings import groupings
 from test_wilcoxon import COMPARISONS, data, outputs
+
+import eca_deg
 
 
 def _gpu_ok():

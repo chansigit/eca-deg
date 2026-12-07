@@ -8,9 +8,9 @@ import sys
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from test_wilcoxon import COMPARISONS, data, outputs
 
 import eca_deg
-from test_wilcoxon import COMPARISONS, data, outputs
 
 w = eca_deg.wilcoxon
 

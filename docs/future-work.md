@@ -60,7 +60,8 @@ experiments.md. What is left is mostly outside the engine's two passes.
 ## Packaging and upkeep
 
 - On PyPI since 0.1.2 (12-06, the five general wheels).
-- No CI: a GitHub workflow for the tests without a GPU and ruff.
+- CI since 12-06 (`.github/workflows/ci.yml`): ruff, the CPU build on Python 3.9, 3.12 and 3.13, the ISA check and
+  the tests without a GPU (scanpy's on 3.12).
 - Left from the 0.1.2 review: the GPU scatter reads the CSR indices a second time without checking them again (a
   caller changing them meanwhile is undefined); explicit zeros in a CSR take space in the copy and on the GPU.
 
