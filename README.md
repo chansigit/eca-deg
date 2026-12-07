@@ -76,7 +76,8 @@ wheels.
 scipy matrix in host memory or a `cupyx.scipy.sparse` CSR matrix already on the GPU (read where it is). The engine
 (`eca_deg/_gpu.so`, `src/gpu.cu`) carries the CUDA runtime and needs only the driver: machine code for V100 to
 H100 (compute capability 7.0 to 9.0) and PTX for newer GPUs; a CUDA 12 driver. Limits of this version: at most
-65,536 genes, fewer than 2^21 cells, and the matrix's levels must fit on the GPU. The result table is built on the
+65,536 genes, fewer than 2^21 cells, and the matrix's levels must fit on the GPU. The engine keeps the device
+memory of a call for the next one (its own pool, like cupy's); `eca_deg.release_gpu_memory()` gives it back. The result table is built on the
 CPU. K562 (310 k cells, 2,058 groups) every group against the rest with the full table, on one L40S: 0.40 s from
 GPU memory, against 1.35-1.50 s for rapids-singlecell's exact Wilcoxon ([docs/experiments.md](https://github.com/chansigit/eca-deg/blob/main/docs/experiments.md)).
 

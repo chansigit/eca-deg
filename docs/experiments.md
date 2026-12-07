@@ -875,6 +875,47 @@ download 0.09-0.12 s, in both settings):
 
 Script: `runs/deg-dev-20261203/gpuhost.Chwd/` (gprof.py, job.sh).
 
+## GPU kernels and device memory (12-07; 0.1.4)
+
+Candidates on branch gpu-opt (not merged), each A/B'd on an L40S (Xeon 6426Y; bench.py: K562 vs rest, K562 vs
+the control, the Fat round, tie on and off, matrix in device memory, 8 threads, 5 calls after a warm-up, 3 rounds
+alternated, median per round). Every candidate gave base's bytes in every case.
+
+- **v3, kept: statistics on 32 lanes.** genes_kernel had lane 0 of each warp compute every comparison's z, means
+  and counts in FP64 (ncu, base: FP64 pipe 86 %, issue slots 9 %). Now each lane holds one comparison's sums and
+  put() runs on 32 lanes at once. genes stage K562 0.055 -> 0.012 s, Fat 0.061 -> 0.053 s.
+- **Own memory pool, kept.** Device buffers from eca-deg's own pool per device (cudaMemPoolCreate, release threshold
+  unlimited), freed with cudaFreeAsync: a call reuses the last call's memory. The frees had cost 0.010-0.012 s per
+  K562 call and 0.008 s per Fat call; now 0. `eca_deg.release_gpu_memory()` trims the pool. The device's default
+  pool is left alone (other libraries in the process use it). The same pool with release threshold 0 (v4k0) is
+  worse than cudaFree: 0.060 s of frees per K562 call.
+- **v1, dropped: shared memory sized by the call** (no jobs area without local comparisons, no tie area without
+  tie correction): 3 blocks per SM instead of 2 where it fits. Mixed: Fat no-tie 0.088 -> 0.074 s, but K562 vs rest
+  0.109 -> 0.114 s and Fat with tie 0.097 -> 0.102 s (genes 0.012 -> 0.018 s on K562 vs rest at 3 blocks).
+- **v2, dropped: count and scatter by chunks of rows** (512 threads, per-chunk cursors in shared memory, two 16-bit
+  cursors per word): layout 0.041 -> 0.474 s. ncu (job 55000833): scatter_chunk 478 ms against scatter_csr's 61 ms,
+  1,818 cycles per issued instruction, of them 647 waiting on the LG queue and 550 on the MIO queue; DRAM 30 %,
+  SM 5 %; 2.43 G global sectors mostly uncoalesced (a group start per value) and 96 M excess shared wavefronts (the
+  packed atomics with return). The layout stays as it is (L2-bound, 69-72 %).
+- **v5, dropped: genes in slices**, each slice's results downloaded on a second stream while the next slices run
+  (4 or 8 slices): within the spread of the pool alone (K562 vs rest 0.100-0.105 against 0.097-0.107 s).
+
+| median per round (s) | base (0.1.3) | + v3 | + v3 + own pool (0.1.4) |
+|---|---|---|---|
+| K562 vs rest, tie | 0.151-0.155 | 0.109-0.112 | 0.098-0.100 |
+| K562 vs rest, no tie | 0.153 | 0.110 | 0.098 |
+| K562 vs the control, tie | 0.141-0.142 | 0.113-0.114 | 0.101-0.103 |
+| K562 vs the control, no tie | 0.142 | 0.110-0.111 | 0.098-0.099 |
+| Fat round, tie | 0.105-0.106 | 0.096-0.097 | 0.091-0.094 |
+| Fat round, no tie | 0.095-0.096 | 0.088 | 0.083 |
+
+(job 55004861, sh04-01n12; job 55000360 the same for base and + v3 and the other candidates; the GPU tests,
+with a call after release_gpu_memory(), 12 passed there.) The K562 call is now layout 0.041, download 0.028,
+genes 0.012, count 0.010 s: the layout (scatter) and the download are what is left.
+
+Scripts and outputs: `runs/deg-dev-20261203/gpuopt.ZfQJ/` (bench.py, ab.sh, final.sh, ab-*.out, final-*.out,
+ncu-scatter.sh).
+
 ## Wheels for glibc 2.17 (CentOS 7, manylinux2014; 12-06)
 
 A user on CentOS 7 nodes (glibc 2.17) could not install the wheels. The code itself needs no glibc symbol newer
