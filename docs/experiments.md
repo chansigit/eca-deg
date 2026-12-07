@@ -856,7 +856,21 @@ Built instead in quay.io/pypa/manylinux2014_x86_64 with conda-forge's GCC 14.4 (
 - The GPU engine builds the same way (nvcc 12.8 with `-ccbin` the conda g++, static libstdc++): glibc 2.17
   symbols at most, no libstdc++ dependency; not run on a GPU yet.
 
-Scripts and outputs: `runs/deg-dev-20261203/ml2014.u64t/` (ab.py, ab.MLN.txt). Not in the release script yet.
+- A crash the tests did not show (found by the eca-umap session on its own wheel): the static libstdc++ left its
+  STB_GNU_UNIQUE symbols exported (`_gpu.so` 106 of 4,244 exported symbols, `_core` 5 of 888, among them the
+  locale facet ids and std::string's `_S_empty_rep_storage`). Such symbols bind process-wide whatever RTLD_LOCAL
+  says, so they mix with the system libstdc++ a later module loads: on glibc 2.17, loading the GPU engine and then
+  `from scipy.spatial import cKDTree` aborts with `free(): invalid pointer` in `std::locale::_Impl`. The tests
+  import scipy first, which does not trigger it. Fixed by `-Wl,--exclude-libs,ALL` (nvcc: `-Xlinker
+  --exclude-libs,ALL`): 0 UNIQUE, 7 and 3 exported symbols; every Python survives eca-deg (CPU, then the GPU
+  library) before cKDTree and the reverse. The first five wheels were never uploaded.
+- Released 12-06 as extra files of 0.1.3 (built from c36be6b with `tools/build-wheels.sh manylinux2014`, owner's
+  OK): on glibc 2.17 every Python 28 passed, 12 skipped; the GPU tests 11 passed on an RTX 2080 Ti (job 54974321,
+  the uploaded `_gpu.so`); `pip install eca-deg==0.1.3 numpy==2.2.6` from PyPI in the manylinux2014 image takes the
+  new wheel.
+
+Scripts and outputs: `runs/deg-dev-20261203/ml2014.u64t/` (ab.py, ab.MLN.txt, order.py, test-ml2014-b.txt,
+gputest.sh).
 
 ## Pitfalls met
 
