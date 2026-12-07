@@ -55,7 +55,12 @@ const Variant* choose() {
     }
     __builtin_cpu_init();
     const char* name = "sse2";
+// GCC knows znver5 from 14 on; built with an older one, Zen 5 takes the avx512 build
+#if defined(__clang__) ? __clang_major__ >= 19 : __GNUC__ >= 14
     if (__builtin_cpu_is("znver4") || __builtin_cpu_is("znver5")) name = "znver4";
+#else
+    if (__builtin_cpu_is("znver4")) name = "znver4";
+#endif
     else if (__builtin_cpu_is("skylake-avx512")) name = "avx2";
     else if (__builtin_cpu_supports("x86-64-v4")) name = "avx512";
     else if (__builtin_cpu_is("znver2")) name = "znver2";
