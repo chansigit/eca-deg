@@ -142,3 +142,12 @@ def test_matrix_on_the_gpu():
     D = cpsp.csr_matrix((cp.asarray(X.data), cp.asarray(X.indices), cp.asarray(X.indptr)), shape=X.shape)
     with pytest.raises(ValueError, match="sorted"):
         eca_deg.wilcoxon(D, codes, device="gpu")
+
+
+def test_release_memory_between_calls():
+    dense, codes = data(n=900, g=60, seed=6)
+    X = sp.csr_matrix(dense)
+    same(X, codes, COMPARISONS)
+    eca_deg.release_gpu_memory()
+    same(X, codes, COMPARISONS)  # a call after the release allocates again
+    eca_deg.release_gpu_memory()

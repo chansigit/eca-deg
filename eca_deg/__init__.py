@@ -16,7 +16,7 @@ from ._core import engine_name, make_table, run_engine
 from ._scanpy import rank_genes_groups
 
 __version__ = "0.1.3"
-__all__ = ["Result", "engine_name", "rank_genes_groups", "wilcoxon"]
+__all__ = ["Result", "engine_name", "rank_genes_groups", "release_gpu_memory", "wilcoxon"]
 
 
 def _cpus():
@@ -155,6 +155,16 @@ def _joint(cols):
     jcodes = np.full(n, -1, np.int32)
     jcodes[inc] = key.ravel()
     return sub[first] - 1, jcodes
+
+
+def release_gpu_memory():
+    """Give back the device memory the GPU engine keeps between calls (its own pool; a call reuses it instead of
+    allocating). Nothing to do if the GPU engine never ran."""
+    import ctypes
+
+    lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_gpu.so")
+    if os.path.exists(lib) and ctypes.CDLL(lib).ed_gpu_release_memory() != 0:
+        raise RuntimeError("eca-deg could not release its GPU memory")
 
 
 def wilcoxon(

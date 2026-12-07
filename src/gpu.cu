@@ -48,6 +48,11 @@ inline void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+// Device memory comes from eca-deg's own pool on each device, which keeps what a call freed for the next call (a
+// cudaFree costs about 0.01 s per call); ed_gpu_release_memory gives it back. Without pools, cudaMalloc as before.
+cudaMemPool_t pool_of[64] = {};  // by device; created under one_call, kept for the process
+cudaMemPool_t cur_pool = nullptr;
+
 template <class T>
 struct DBuf {  // device array
     T* p = nullptr;
@@ -57,10 +62,11 @@ struct DBuf {  // device array
     ~DBuf() { release(); }
     void alloc(i64 n, const char* what) {
         release();
-        ck(cudaMalloc(&p, (n > 0 ? n : 1) * sizeof(T)), what);
+        const size_t b = (n > 0 ? n : 1) * sizeof(T);
+        ck(cur_pool ? cudaMallocFromPoolAsync(reinterpret_cast<void**>(&p), b, cur_pool, 0) : cudaMalloc(&p, b), what);
     }
     void release() {
-        if (p) cudaFree(p);
+        if (p) cur_pool ? cudaFreeAsync(p, 0) : cudaFree(p);
         p = nullptr;
     }
 };
@@ -713,6 +719,21 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     // both while one waits. On every way out the stream is drained before the lock goes: no copy from a pinned buffer
     // may still run when the next call fills it.
     std::lock_guard<std::mutex> lock(one_call);
+    cur_pool = nullptr;
+    if (dev < 64) {
+        int ok = 0;
+        ck(cudaDeviceGetAttribute(&ok, cudaDevAttrMemoryPoolsSupported, dev), "attribute");
+        if (ok && !pool_of[dev]) {
+            cudaMemPoolProps pp = {};
+            pp.allocType = cudaMemAllocationTypePinned;
+            pp.location.type = cudaMemLocationTypeDevice;
+            pp.location.id = dev;
+            ck(cudaMemPoolCreate(&pool_of[dev], &pp), "memory pool");
+            unsigned long long keep = ~0ull;
+            ck(cudaMemPoolSetAttribute(pool_of[dev], cudaMemPoolAttrReleaseThreshold, &keep), "memory pool");
+        }
+        cur_pool = ok ? pool_of[dev] : nullptr;
+    }
     struct Drain {
         ~Drain() { cudaStreamSynchronize(0); }
     } drain;
@@ -941,6 +962,14 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
 }  // namespace
 }  // namespace gpu
 }  // namespace ed
+
+// Gives the device memory kept between calls back to the driver (every device's pool).
+extern "C" __attribute__((visibility("default"))) int ed_gpu_release_memory() {
+    std::lock_guard<std::mutex> lock(ed::gpu::one_call);
+    for (auto pl : ed::gpu::pool_of)
+        if (pl && cudaMemPoolTrimTo(pl, 0) != cudaSuccess) return 1;
+    return 0;
+}
 
 // Error bits as the CPU engine's; E_GPU with the message for a CUDA failure or a limit of this version.
 extern "C" __attribute__((visibility("default"))) int ed_gpu_run(const ed::Matrix* m, const ed::Tests* t,
