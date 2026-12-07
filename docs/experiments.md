@@ -827,6 +827,26 @@ rest, Milan dev node (EPYC 7543P), 4 threads, table only, median of 5, two build
 0.498-0.510 s, top 50 0.089-0.090 -> 0.085-0.086 s. Under 5 % where it gains and a loss on the default full table:
 dropped, TB stays 8. At 4 threads the full table (0.36 s) is a quarter of the engine's call (1.54-1.59 s).
 
+## GPU: the results on 2 MB pages (12-06, kept)
+
+The GPU engine's result arrays (allocated by the caller's numpy) were first touched by the download, 4 KB at a
+time. As the CPU engine does since 0.1.2: madvise(MADV_HUGEPAGE) on the arrays' inner 2 MB pieces and one host
+thread per piece touching them while the kernels run (src/gpu.cu `touch`). A = 0.1.3's general cp312 wheel, B = the
+same with the new `_gpu.so`; matrix in device memory, 16 threads, 5 calls per case after a warm-up, 3 rounds
+alternated; job 54978212 on an H100 80GB (sh04-01n01, Xeon 8462Y+, THP madvise; the L40S queue had held the job
+for hours, and A and B share the card, so any card with 24 GB did). Every hash the same.
+
+| | A (0.1.3) | B (2 MB pages) |
+|---|---|---|
+| K562 every group vs rest, call min / median | 0.083-0.089 / 0.084-0.198 s | 0.076-0.078 / 0.078-0.115 s |
+| K562 vs the control, median | 0.084-0.085 s | 0.076-0.077 s |
+| Fat round (both clusterings), median | 0.063-0.064 s | 0.063 s |
+| freeing the results (K562) | 0.028-0.032 s | 0.002 s |
+
+The K562 medians vs rest swing on this shared node in both (one slow round each); the minima and the control
+case, which hold still, show B about 0.007 s (8-9 %) faster. Freeing a result on 2 MB pages costs almost nothing:
+0.03 s less after every call, outside wilcoxon()'s own time. Fat's results are small; no change. Merged.
+
 ## Wheels for glibc 2.17 (CentOS 7, manylinux2014; 12-06)
 
 A user on CentOS 7 nodes (glibc 2.17) could not install the wheels. The code itself needs no glibc symbol newer
