@@ -637,6 +637,37 @@ calls. Memory: lower than illico's in every K562 cell, but no longer in Fat at 1
 rows where 256 per row took 41 MB, the +81 MB measured. That is the trigger docs/future-work.md names for a block
 rule from a byte budget.
 
+### Sapphire Rapids, eca-deg 0.1.2 against illico (12-07)
+
+Job 54921671 (bigmem, sh04-01n16, Xeon Platinum 8462Y+, 64 cores, the whole node; started 12-07 06:22 after 18 h
+in the queue). eca-deg 0.1.2 (the snapshot of the Rome rerun, avx512 build) and illico with the same scripts; three
+calls per cell, median (fastest), memory = peak RSS above the input. eca-deg includes the top-50 result table.
+
+| Task | Threads | eca-deg 0.1.2 | illico |
+|---|---|---|---|
+| K562, every group vs the rest | 1 | 10.2 s (8.5), 0.57 GB | 91.6 s (88.4), 1.19 GB |
+| | 8 | 1.28 s (0.91), 0.57 GB | 16.2 s (14.6), 2.38 GB |
+| | 64 | 1.68 s (1.05), 0.57 GB | 18.0 s (10.3), 9.57 GB |
+| K562, every group vs the control | 1 | 9.6 s (8.1), 0.57 GB | 100.9 s (99.8), 1.18 GB |
+| | 8 | 1.33 s (1.00), 0.57 GB | 17.3 s (17.0), 1.19 GB |
+| | 64 | 1.18 s (0.28), 0.57 GB | 4.19 s (3.45), 1.50 GB |
+| Fat r1.0 round | 1 | 2.13 s (1.66), 0.10 GB | 75.0 s (73.9), 0.14 GB |
+| | 8 | 0.316 s (0.303), 0.10 GB | 12.4 s (11.9), 0.37 GB |
+| | 64 | 0.133 s (0.093), 0.12 GB | 12.2 s (9.5), 1.50 GB |
+| Fat r2.0 round | 1 | 2.39 s (1.81), 0.13 GB | 71.0 s (69.0), 0.18 GB |
+| | 8 | 0.358 s (0.330), 0.14 GB | 13.5 s (12.6), 0.41 GB |
+| | 64 | 0.112 s (0.107), 0.16 GB | 12.4 s (11.3), 1.48 GB |
+
+- eca-deg wins every cell: 3.6x (K562 vs the control, 64 threads, medians) to 110x (Fat r2.0, 64 threads), with
+  less memory in every cell (illico 9.6 GB at 64 threads on K562 vs the rest).
+- The node was noisy for both tools: medians far above the fastest call (eca-deg K562 vs the control at 64
+  threads 1.18 against 0.28 s; illico K562 vs the rest at 64 threads 18.0 against 10.3 s, its first call 3.6 s), and
+  both Fat clusterings in one call took 0.082 s in round 1 and 0.278 s in round 2. eca-deg at 1 thread is also
+  slower here than on Rome (10.2 against 6.5 s). Not investigated; these numbers show the ratio, not the node's
+  best. The engine alone on this node class was 0.142 s for K562 vs the rest at 64 threads (12-06).
+
+Script: `snap-012.BhH1/job_bench.sh`; results `runs/deg-dev-20261203/results-54921671.jsonl`.
+
 ## Accuracy (against exact, unquantized ranks)
 
 - **Fat**, our engine with ties uncorrected vs eca-rsi's current engine (scanpy Wilcoxon, no tie correction):
