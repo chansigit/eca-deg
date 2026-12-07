@@ -142,3 +142,36 @@ def test_matrix_on_the_gpu():
     D = cpsp.csr_matrix((cp.asarray(X.data), cp.asarray(X.indices), cp.asarray(X.indptr)), shape=X.shape)
     with pytest.raises(ValueError, match="sorted"):
         eca_deg.wilcoxon(D, codes, device="gpu")
+
+
+@pytest.mark.parametrize("tie", [True, False])
+def test_matrix_on_the_gpu_by_chunks(tie):
+    """A matrix on the device is laid out by chunks of a group's rows (several chunks per group here); the global
+    cursors (ECA_DEG_GPU_CHUNK=0) and the CPU give the same bytes. Several groupings, sets of reference clusters."""
+    cpsp = pytest.importorskip("cupyx.scipy.sparse")
+    dense, codes = data(n=3000, g=70, seed=8)
+    X = sp.csr_matrix(dense)
+    want = outputs(eca_deg.wilcoxon(X, codes, COMPARISONS, tie_correct=tie, n_threads=3))
+    dense2, cols, comps = groupings()
+    want2 = [outputs(r) for r in eca_deg.wilcoxon(sp.csr_matrix(dense2), cols, comps, tie_correct=tie, n_threads=3)]
+    for chunk in ("1", "0"):
+        os.environ["ECA_DEG_GPU_CHUNK"] = chunk
+        try:
+            got = eca_deg.wilcoxon(cpsp.csr_matrix(X), codes, COMPARISONS, tie_correct=tie, device="gpu")
+            assert outputs(got) == want
+            got2 = eca_deg.wilcoxon(cpsp.csr_matrix(sp.csr_matrix(dense2)), cols, comps, tie_correct=tie, device="gpu")
+            assert [outputs(r) for r in got2] == want2
+        finally:
+            del os.environ["ECA_DEG_GPU_CHUNK"]
+
+
+def test_matrix_on_the_gpu_too_wide_for_chunks():
+    """60,000 genes: two 16-bit cursors per gene take 120 KB, more than a block's shared memory on most GPUs: the
+    global cursors then (the same bytes)."""
+    cpsp = pytest.importorskip("cupyx.scipy.sparse")
+    rng = np.random.default_rng(2)
+    X = sp.random(300, 60000, density=0.002, format="csr", random_state=3, dtype=np.float32)
+    X.data = np.round(X.data * 5, 2).astype(np.float32)
+    codes = rng.integers(0, 3, 300)
+    want = outputs(eca_deg.wilcoxon(X, codes, [(0, None), (1, 2)], n_threads=3))
+    assert outputs(eca_deg.wilcoxon(cpsp.csr_matrix(X), codes, [(0, None), (1, 2)], device="gpu")) == want
