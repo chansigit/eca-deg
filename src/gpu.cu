@@ -40,6 +40,7 @@ using u64 = unsigned long long;
 using i64 = int64_t;
 
 constexpr int NT = 256, NW = NT / 32;
+constexpr int HOST_THREADS = 8;  // threads for the result pages on the host (touch, download)
 
 struct CudaError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -936,17 +937,20 @@ int run(const Matrix& M, const Tests& T, const Out& O) {
     mark();
     if (ng > 0 && C > 0) genes_kernel<<<blocks, NT, d.use_shared ? smem : 0>>>(d, dnext.p);
     ck(cudaGetLastError(), "genes");
-    touch(O.z, no * static_cast<i64>(sizeof(double)), nthr);
-    touch(O.nz1, no * static_cast<i64>(sizeof(int)), nthr);
-    touch(O.nz2, no * static_cast<i64>(sizeof(int)), nthr);
-    touch(O.mean1, no * static_cast<i64>(sizeof(float)), nthr);
-    touch(O.mean2, no * static_cast<i64>(sizeof(float)), nthr);
+    // the caller's pages are touched and filled by at most HOST_THREADS threads: memory-bound, and more threads faulting
+    // 2 MB pages at once only wait on each other (L40S node, 16 threads: 0.10-0.20 s a call against 0.10 s; experiments.md)
+    const int hthr = std::min(nthr, HOST_THREADS);
+    touch(O.z, no * static_cast<i64>(sizeof(double)), hthr);
+    touch(O.nz1, no * static_cast<i64>(sizeof(int)), hthr);
+    touch(O.nz2, no * static_cast<i64>(sizeof(int)), hthr);
+    touch(O.mean1, no * static_cast<i64>(sizeof(float)), hthr);
+    touch(O.mean2, no * static_cast<i64>(sizeof(float)), hthr);
     mark();
-    download(O.z, dz.p, no, hb, fr, nthr);
-    download(O.nz1, dnz1.p, no, hb, fr, nthr);
-    download(O.nz2, dnz2.p, no, hb, fr, nthr);
-    download(O.mean1, dm1.p, no, hb, fr, nthr);
-    download(O.mean2, dm2.p, no, hb, fr, nthr);
+    download(O.z, dz.p, no, hb, fr, hthr);
+    download(O.nz1, dnz1.p, no, hb, fr, hthr);
+    download(O.nz2, dnz2.p, no, hb, fr, hthr);
+    download(O.mean1, dm1.p, no, hb, fr, hthr);
+    download(O.mean2, dm2.p, no, hb, fr, hthr);
     mark();
     if (T.profile)
         std::fprintf(stderr,
