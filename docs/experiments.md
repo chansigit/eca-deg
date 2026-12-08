@@ -947,6 +947,62 @@ genes 0.012, count 0.010 s: the layout (scatter) and the download are what is le
 Scripts and outputs: `runs/deg-dev-20261203/gpuopt.ZfQJ/` (bench.py, ab.sh, final.sh, ab-*.out, final-*.out,
 ncu-scatter.sh).
 
+## GPU at 16 threads, and against rapids-singlecell with 0.1.4 (12-07/08)
+
+**16 threads on an L40S node.** With the full table built after every call (the rapids comparison's workload),
+0.1.4's engine took 0.100 s at 8 threads and 0.19-0.21 s at 16 (job 55071976, sh04-11n09). Repeated calls without
+the table (bench.py, job 55095981, sh04-07n12) did not show it: K562 vs rest 0.095-0.098 s at 16 threads against
+0.1.3's 0.150-0.152 s, same at 8. When it happens the time goes to the two host steps: the touch of the result pages
+(the genes mark 0.045-0.055 s for a kernel of 0.012) and the copies from the pinned buffers (download 0.10 against
+0.026 s). 0.1.3 shows the same slow download on a process's first call. These nodes: Xeon Gold 6426Y, 4 NUMA nodes,
+THP `defrag` = always, the job's 16 CPUs spread over the sockets.
+
+Switches in an experiment build (job 55101305, sh04-07n11, bench_ours3 workload, K562 vs rest from device memory,
+3 rounds, engine median per round):
+
+| 16 threads | engine | with the full table |
+|---|---|---|
+| 0.1.3 | 0.176-0.245 s | 0.273-0.405 s |
+| 0.1.4 | 0.099-0.198 s | 0.201-0.353 s |
+| touch on at most 8 threads | 0.140-0.180 s | 0.242-0.372 s |
+| no touch (the copies fault) | 0.103-0.182 s | 0.207-0.288 s |
+| no 2 MB pages | 0.138-0.249 s | 0.244-0.375 s |
+| copies on at most 8 threads | 0.128-0.137 s | 0.236-0.241 s |
+| touch and copies on at most 8 threads ("c8") | 0.099-0.102 s | 0.206-0.244 s |
+
+At 8 threads every variant gave 0.099-0.105 s except no 2 MB pages (0.131-0.143 s).
+
+c8 against 0.1.4 (same hashes in every case; GPU tests 12 passed on both cards):
+
+| | L40S (job 55114669) 0.1.4 / c8 | H100 (job 55114672) 0.1.4 / c8 |
+|---|---|---|
+| bench.py K562 vs rest, 16 threads, median per round | 0.093-0.095 / 0.096-0.100 s | 0.074-0.076 / 0.076-0.078 s |
+| the same, slowest single call | 0.198-0.212 / 0.103-0.107 s | 0.080-0.100 / 0.078-0.094 s |
+| K562 vs the control, 16 threads, median per round | 0.095-0.190 / 0.097-0.100 s | 0.072-0.079 / 0.074-0.080 s |
+| bench_ours3, 16 threads, engine / with table | 0.099 / 0.200-0.203 against 0.100-0.102 / 0.204-0.282 s | 0.077-0.078 / 0.163-0.164 against 0.079-0.080 / 0.172-0.178 s |
+| 8 threads | the same | the same |
+
+Not kept (owner, 12-08): c8 removes the L40S node's occasional doubling but costs the H100 1-3 % in the engine and 5-8 %
+with the table (pages first touched by 8 threads sit on fewer NUMA nodes for the 16-thread table). At 8 threads both
+cards are as fast as at 16 and steady, so the README says: on such nodes call the GPU engine with `n_threads=8`.
+Branch `archive/gpu-hostcap`.
+
+**Against rapids-singlecell** on the same kind of node (L40S, Xeon Gold 6426Y, 16 CPUs). rapids: job 55061892,
+`rsc.tl.rank_genes_groups`, tie correction, every gene; eca-deg 0.1.4: `wilcoxon(device="gpu")` plus `table(full=True)`
+(every gene of every comparison with z, p, BH, logFC and both fractions), jobs 55071976 and 55114669. Median of the
+calls after the first:
+
+| Task | Input | eca-deg 0.1.4, 8 threads | eca-deg 0.1.4, 16 threads | rsc 0.18.1 | rsc 0.19.0rc2 |
+|---|---|---|---|---|---|
+| K562 vs rest | host | 0.649 s | 1.26 s | 1.86 s | 1.63 s |
+| | device | 0.259-0.322 s | 0.200-0.338 s | 1.55 s | 1.37 s |
+| K562 vs the control | host | 0.737 s | 1.27 s | 2.06 s | 1.23 s |
+| | device | 0.322 s | 0.410 s | 1.47 s | 0.96 s |
+
+From device memory eca-deg is 3.0-6.8x faster than rapids' exact test (8 threads); from host memory 1.7-2.9x at 8
+threads, but at 16 threads the host path is slower than at 8 on this node (host packing; the same NUMA effect, not
+studied further). The engine alone from device memory: 0.10 s; the rest is the table on the CPU.
+
 ## Wheels for glibc 2.17 (CentOS 7, manylinux2014; 12-06)
 
 A user on CentOS 7 nodes (glibc 2.17) could not install the wheels. The code itself needs no glibc symbol newer
