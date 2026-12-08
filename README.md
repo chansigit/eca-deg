@@ -39,6 +39,15 @@ Speed notes for callers (measured in [docs/experiments.md](https://github.com/ch
   counting its release (numpy leaves it off there because compaction was slow on them; a node short of free 2 MB
   blocks falls back to 4 KB pages by itself).
 
+Against illico (Rust, tie correction on, continuity off), one Sapphire Rapids node (Xeon Platinum 8462Y+, 4 x 16
+cores), NUMA-pinned, eca-deg 0.1.4 with its top-50 result table, median of three calls:
+
+| Task | 1 thread | 8 threads | 64 threads | memory |
+|---|---|---|---|---|
+| K562 (310 k cells, 2,058 groups), every group vs the rest | 5.98 s vs 81.8 s | 0.80 s vs 11.3 s | 0.152 s vs 3.45 s | 0.57 GB vs 1.2-9.6 GB |
+| K562, every group vs the control | 6.62 s vs 94.9 s | 0.88 s vs 14.3 s | 0.166 s vs 3.13 s | 0.57 GB vs 1.2-1.5 GB |
+| One MSP round of TS Fat (80 k cells, 42 k genes, 56 comparisons) | 1.44 s vs 71.1 s | 0.205 s vs 10.8 s | 0.087 s vs 3.52 s | 0.10 GB vs 0.13-1.56 GB |
+
 More: [docs/experiments.md](https://github.com/chansigit/eca-deg/blob/main/docs/experiments.md), every optimization tried, kept or dropped, and why.
 
 ## scanpy

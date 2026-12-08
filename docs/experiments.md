@@ -668,6 +668,34 @@ calls per cell, median (fastest), memory = peak RSS above the input. eca-deg inc
 
 Script: `snap-012.BhH1/job_bench.sh`; results `runs/deg-dev-20261203/results-54921671.jsonl`.
 
+### Sapphire Rapids again, NUMA-pinned (12-08)
+
+The same node (sh04-01n16) has 4 sockets of 16 cores and 1 TB each; the first run left placement to the kernel. Rerun
+with every tool pinned the same way: up to 16 threads on socket 0 with its memory (`numactl --cpunodebind=0
+--membind=0`), 64 threads with memory interleaved over the 4 sockets (`numactl --interleave=all`). eca-deg 0.1.4
+(image wheel; the CPU engine as 0.1.2's), job 55061874; illico job 55151668 (the first job ran eca-deg only: the tool
+list went in unquoted). Median of three calls after the first (the fastest within 1 % of it in every cell now),
+memory = peak RSS above the input:
+
+| Task | Threads | eca-deg 0.1.4 | illico | eca-deg faster |
+|---|---|---|---|---|
+| K562, every group vs the rest | 1 | 5.98 s, 0.57 GB | 81.8 s, 1.18 GB | 13.7x |
+| | 8 | 0.801 s, 0.57 GB | 11.3 s, 2.38 GB | 14.1x |
+| | 64 | 0.152 s, 0.57 GB | 3.45 s, 9.57 GB | 22.7x |
+| K562, every group vs the control | 1 | 6.62 s, 0.57 GB | 94.9 s, 1.19 GB | 14.3x |
+| | 8 | 0.883 s | 14.3 s, 1.20 GB | 16.2x |
+| | 64 | 0.166 s | 3.13 s, 1.50 GB | 18.9x |
+| Fat r1.0 round | 1 | 1.44 s, 0.10 GB | 71.1 s, 0.13 GB | 49x |
+| | 8 | 0.205 s | 10.8 s, 0.37 GB | 52x |
+| | 64 | 0.087 s, 0.11 GB | 3.52 s, 1.56 GB | 41x |
+| Fat r2.0 round | 1 | 1.60 s, 0.13 GB | 68.0 s, 0.18 GB | 43x |
+| | 8 | 0.228 s | 11.1 s, 0.38 GB | 49x |
+| | 64 | 0.066 s, 0.15 GB | 4.38 s, 1.56 GB | 66x |
+
+Both Fat clusterings in one call: 1.91 s (1 thread), 0.27 s (8), 0.068-0.073 s (64), against 2.94 / 0.41 / 0.10 s
+for two calls. Pinning is what changed (the CPU engine is the same): eca-deg 1 thread 10.2 -> 5.98 s, 64 threads
+1.68 -> 0.152 s; illico 64 threads 18.0 -> 3.45 s. Use these numbers, not the first run's.
+
 ## Accuracy (against exact, unquantized ranks)
 
 - **Fat**, our engine with ties uncorrected vs eca-rsi's current engine (scanpy Wilcoxon, no tie correction):

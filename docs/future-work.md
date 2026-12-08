@@ -30,7 +30,7 @@ experiments.md. What is left is mostly outside the engine's two passes.
    the GPU: the layout's scatter (0.041 s, L2-bound; chunked scatter tried and dropped) and the download (0.028 s).
 2. **Head-to-head with 0.1.2.** Rome done 12-06 (experiments.md, "Rome again with 0.1.2": 1.4-2.0x faster than
    3800981 in every cell; memory lost one cell to illico, below); the Sapphire Rapids node (eca-deg and illico) done
-   12-07 (3.6-110x, less memory in every cell; the node was noisy, a quiet rerun would give its best times). The table in experiments.md is from 12-04 (eca-deg 3800981). Again: illico and
+   12-08, NUMA-pinned (13.7-66x, less memory in every cell; README table). The table in experiments.md is from 12-04 (eca-deg 3800981). Again: illico and
    scanpy 1.13 `wilcoxon_illico` on the CPU, rapids-singlecell on the GPU; on a whole Rome node, a whole Sapphire
    Rapids node and an L40S; K562 vs rest, K562 vs the control, one Fat MSP round; top-50 and full tables; time and
    peak memory above the input. The README's speed table comes from it.
