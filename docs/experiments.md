@@ -999,7 +999,7 @@ calls after the first:
 | K562 vs the control | host | 0.737 s | 1.27 s | 2.06 s | 1.23 s |
 | | device | 0.322 s | 0.410 s | 1.47 s | 0.96 s |
 
-From device memory eca-deg is 3.0-6.8x faster than rapids' exact test (8 threads); from host memory 1.7-2.9x at 8
+From device memory eca-deg is 3.0-6.0x faster than rapids' exact test (8 threads); from host memory 1.7-2.9x at 8
 threads, but at 16 threads the host path is slower than at 8 on this node (host packing; the same NUMA effect, not
 studied further). The engine alone from device memory: 0.10 s; the rest is the table on the CPU.
 
