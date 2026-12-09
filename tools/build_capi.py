@@ -31,14 +31,19 @@ for node in ast.parse(open("setup.py").read()).body:
 common = flags["COMMON"] + ["-fPIC", "-Isrc"]
 
 
-def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+def git(*args, check=False):
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=check).stdout.strip()
+
+
+# the version is the library's only name for its code (callers key cached results on it): no checkout, no build
+if git("rev-parse", "--is-inside-work-tree") != "true":
+    sys.exit("build_capi.py: not in a git checkout; the version could not name the commit")
 
 
 version = re.search(r'^version = "([^"]+)"', open("pyproject.toml").read(), re.M).group(1)
 dirty = bool(git("status", "--porcelain"))
 if dirty or git("describe", "--exact-match", "--tags", "HEAD") != "v" + version:
-    version += "+g" + git("rev-parse", "--short=7", "HEAD") + (".dirty" if dirty else "")
+    version += "+g" + git("rev-parse", "--short=7", "HEAD", check=True) + (".dirty" if dirty else "")
 
 units = [(f"{ns}_{src}", [f"src/{src}.cpp", f"-DED_NS={ns}", *arch.split()]) for ns, arch in flags["VARIANTS"] for src in ("engine", "vmath")]
 units += [(src, [f"src/{src}.cpp", "-march=x86-64"]) for src in ("dispatch", "table")]

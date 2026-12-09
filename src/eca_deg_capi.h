@@ -43,7 +43,7 @@ ECA_DEG_API const char* eca_deg_kernel(void);
  *     is NULL.
  *   A target without rows is an error, as is a reference without rows or one that holds its target; a reference group
  *   without rows (or a number that is no group) counts for nothing.
- * tie_correct, levels_per_unit: as in the Python API (its defaults: 1 and 100.0). n_threads >= 1.
+ * tie_correct, levels_per_unit: as in the Python API (its defaults: 1 and 100.0). 1 <= n_threads <= 65536.
  *
  * Outputs, each [n_comp * k], comparison i in [i * k, (i + 1) * k): its first k genes by z, highest first, equal z by
  * gene index; 0 <= k <= n_cols, k = n_cols for every gene.
@@ -64,13 +64,14 @@ ECA_DEG_API int eca_deg_wilcoxon(
     char* err, int errlen);
 
 /* Per-group sums of chosen genes, from the matrix in CSC (genes x cells: a gene's entries are adjacent).
- *   indptr [n_cols + 1], indices (rows, int32), data (float32): the whole CSC matrix
+ *   indptr [n_cols + 1], indices (rows, int32), data (float32): the whole CSC matrix; indptr from 0, never
+ *          decreasing, indices and data hold indptr[n_cols] entries, a row at most once within a gene
  *   cols   [n_sel] the genes wanted (a gene may repeat)
  *   group  [n_rows] each row's group 0..n_groups-1, or negative for a row that is not counted
  * Outputs, each [n_sel * n_groups], gene cols[c] and group g at [c * n_groups + g]; the function writes all of them.
  *   sum    the sum of the group's values of the gene, in float64, added in the order the CSC stores them
  *   npos   how many of them are > 0
- * n_threads >= 1; each gene is summed by one thread, so the sums are the same bytes for any number. */
+ * 1 <= n_threads <= 65536; each gene is summed by one thread, so the sums are the same bytes for any number. */
 ECA_DEG_API int eca_deg_group_stats(
     int64_t n_rows, int64_t n_cols, const int64_t* indptr, const int32_t* indices, const float* data,
     const int32_t* cols, int64_t n_sel, const int32_t* group, int32_t n_groups, int n_threads,

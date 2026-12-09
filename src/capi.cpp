@@ -95,7 +95,7 @@ int eca_deg_wilcoxon(
             if (indptr[r + 1] < indptr[r]) bad("not a valid CSR matrix (indptr)");
         if (indptr[n_rows] > 0 && (!indices || !data)) bad("indices and data must be given");
         if (!(std::isfinite(levels_per_unit) && levels_per_unit > 0)) bad("levels_per_unit must be a positive number");
-        if (n_threads < 1) bad("n_threads must be at least 1");
+        if (n_threads < 1 || n_threads > 65536) bad("n_threads must be between 1 and 65536");
         if (n_groups < 0 || n_comp < 0 || (n_rows > 0 && !codes) || (n_comp > 0 && !target))
             bad("codes and target must be given, n_groups and n_comp not negative");
         if (k < 0 || k > n_cols) bad("k must be between 0 and n_cols");
@@ -210,23 +210,26 @@ int eca_deg_group_stats(
     char* err, int errlen) {
     try {
         if (n_rows < 0 || n_cols < 0 || n_sel < 0 || n_groups < 0) bad("n_rows, n_cols, n_sel and n_groups must not be negative");
-        if (n_threads < 1) bad("n_threads must be at least 1");
+        if (n_threads < 1 || n_threads > 65536) bad("n_threads must be between 1 and 65536");
         if (!indptr || (n_sel > 0 && !cols) || (n_rows > 0 && !group)) bad("indptr, cols and group must be given");
         if (n_sel > 0 && n_groups > 0 && !(sum && npos)) bad("an output array is missing");
         for (int64_t r = 0; r < n_rows; ++r)
             if (group[r] >= n_groups) bad("group must be below n_groups");
-        for (int64_t c = 0; c < n_sel; ++c) {
+        // the whole indptr, not only the chosen genes' ranges: a range can only be checked against the end
+        if (indptr[0] != 0) bad("not a valid CSC matrix (indptr)");
+        for (int64_t j = 0; j < n_cols; ++j)
+            if (indptr[j + 1] < indptr[j]) bad("not a valid CSC matrix (indptr)");
+        if (indptr[n_cols] > 0 && !(indices && data)) bad("indices and data must be given");
+        for (int64_t c = 0; c < n_sel; ++c)
             if (cols[c] < 0 || cols[c] >= n_cols) bad("a gene in cols is out of range");
-            const int64_t lo = indptr[cols[c]], hi = indptr[cols[c] + 1];
-            if (lo < 0 || hi < lo || (hi > lo && !(indices && data))) bad("not a valid CSC matrix (indptr)");
-        }
         int out_of_range = 0;
 #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) reduction(| : out_of_range)
         for (int64_t c = 0; c < n_sel; ++c) {
             double* s = sum + c * n_groups;
             int64_t* p = npos + c * n_groups;
             for (int32_t g = 0; g < n_groups; ++g) s[g] = 0.0, p[g] = 0;
-            for (int64_t j = indptr[cols[c]]; j < indptr[cols[c] + 1]; ++j) {
+            const int64_t col = cols[c];
+            for (int64_t j = indptr[col]; j < indptr[col + 1]; ++j) {
                 if (static_cast<uint64_t>(static_cast<int64_t>(indices[j])) >= static_cast<uint64_t>(n_rows)) {
                     out_of_range = 1;
                     continue;

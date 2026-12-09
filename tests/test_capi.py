@@ -105,12 +105,23 @@ def test_the_python_apis_bytes(lib, tie):
             rc, err, got = c_wilcoxon(lib, X, codes, COMPARISONS, k, tie_correct=tie, n_threads=threads)
             assert rc == 0, err
             same(got, want)
-    # float64 values and int64 indices: the same bytes as float32 / int32
-    wide = sp.csr_matrix((X.data.astype(np.float64), X.indices.astype(np.int64), X.indptr), X.shape)
+    # int64 indices: the same bytes as int32
+    wide = X.copy()
     wide.indices = X.indices.astype(np.int64)
     rc, err, got = c_wilcoxon(lib, wide, codes, COMPARISONS, 9, tie_correct=tie)
     assert rc == 0, err
     same(got, py_table(X, codes, COMPARISONS, 9, tie))
+    # float64 values are read as float64, not narrowed: values one float32 step away from a level's edge (0.015 is
+    # level 2 in float64, level 1 in float32) give a table the float32 matrix does not
+    d64 = X.astype(np.float64)
+    d64.data = np.round(d64.data, 2) + 0.005
+    assert (np.float32(d64.data) * 100 != d64.data * 100).any()
+    rc, err, got = c_wilcoxon(lib, d64, codes, COMPARISONS, 9, tie_correct=tie)
+    assert rc == 0, err
+    want = py_table(d64, codes, COMPARISONS, 9, tie)
+    same(got, want)
+    narrowed = py_table(d64.astype(np.float32), codes, COMPARISONS, 9, tie)
+    assert any(want[n].tobytes() != np.asarray(narrowed[n]).tobytes() for n in ("z", "logfc"))
 
 
 def test_empty_groups_excluded_rows_and_references(lib):
@@ -197,3 +208,8 @@ def test_group_stats(lib):
         len(err),
     )
     assert (rc, err.value) == (1, b"a gene in cols is out of range")
+    # a range that only the end of indptr shows to be wrong: [0, 2) of a matrix with one entry
+    ip = np.asarray([0, 2, 1], np.int64)
+    one, row, col0 = np.asarray([1.0], np.float32), np.asarray([0], np.int32), np.asarray([0], np.int32)
+    rc = lib.eca_deg_group_stats(2, 2, addr(ip), addr(row), addr(one), addr(col0), 1, addr(np.zeros(2, np.int32)), 1, 1, addr(s), addr(p), err, len(err))
+    assert (rc, err.value) == (1, b"not a valid CSC matrix (indptr)")
