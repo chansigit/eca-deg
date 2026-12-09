@@ -24,4 +24,6 @@ jobs:
         run: pip install scanpy anndata
       - run: python setup.py build_ext --inplace
       - run: python bench/isa_check.py eca_deg/_core*.so
-      - run: PYTHONPATH=. python -m pytest -q -p no:cacheprovider tests
+      - run: python tools/build_capi.py capi  # the C library, tested against the Python API by tests/test_capi.py
+      - run: python bench/isa_check.py capi/libeca_deg.so
+      - run: ECA_DEG_CAPI_LIB=$PWD/capi/libeca_deg.so PYTHONPATH=. python -m pytest -q -p no:cacheprovider tests

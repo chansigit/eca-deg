@@ -69,6 +69,20 @@ selected are in every "rest", as in scanpy; `adata.uns["log1p"]["base"]` is hono
 with two decimals the numbers are scanpy's; on other values they differ by the two-decimal rounding of the values
 (see above). Genes with equal scores are listed by their index (scanpy's order among them is arbitrary).
 
+## C
+
+`libeca_deg.so` carries the engine and a C entry for callers without Python (eca-olap's Rust service):
+`eca_deg_wilcoxon` runs one grouping's comparisons and writes each comparison's top `k` rows of the result table, the
+same bytes as `wilcoxon(...).table(top_n=k)`; `eca_deg_group_stats` sums chosen genes per group from a CSC matrix;
+`eca_deg_version` and `eca_deg_kernel` name the release and the CPU build. Declarations and contract in
+[src/eca_deg_capi.h](src/eca_deg_capi.h). The library exports only these, links libstdc++ in and needs libgomp, libm
+and libc:
+
+```bash
+python tools/build_capi.py <out dir>                              # libeca_deg.so, eca_deg_capi.h, BUILD
+ECA_DEG_CAPI_LIB=<out dir>/libeca_deg.so python -m pytest tests/test_capi.py
+```
+
 ## Install
 
 ```bash
